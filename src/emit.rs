@@ -22,7 +22,7 @@
 use crate::classify::Category;
 use crate::cluster::Cluster;
 use crate::{date_from_unix, json_escape, Commit, CommitPattern};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -536,6 +536,51 @@ pub fn write_outputs(
         .map_err(|e| format!("cannot create output dir {}: {e}", out_dir.display()))?;
     let mut sorted: Vec<&SkillFile> = skills.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let current_names: BTreeSet<&str> = sorted.iter().map(|skill| skill.name.as_str()).collect();
+    let mut stale_dirs = Vec::new();
+    for entry in fs::read_dir(out_dir)
+        .map_err(|e| format!("cannot read output dir {}: {e}", out_dir.display()))?
+    {
+        let entry =
+            entry.map_err(|e| format!("cannot read output dir {}: {e}", out_dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect output entry {}: {e}", path.display()))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_valid_skill_name(name) || current_names.contains(name) {
+            continue;
+        }
+        let mut has_toishi_marker = false;
+        for child in fs::read_dir(&path)
+            .map_err(|e| format!("cannot read skill dir {}: {e}", path.display()))?
+        {
+            let child =
+                child.map_err(|e| format!("cannot read skill dir {}: {e}", path.display()))?;
+            let child_name = child.file_name();
+            if child_name.to_str() == Some("SKILL.md") || child_name.to_str() == Some(SOURCES_FILE)
+            {
+                has_toishi_marker = true;
+                break;
+            }
+        }
+        if has_toishi_marker {
+            stale_dirs.push(path);
+        }
+    }
+    stale_dirs.sort();
+    for dir in stale_dirs {
+        fs::remove_dir_all(&dir)
+            .map_err(|e| format!("cannot remove stale skill dir {}: {e}", dir.display()))?;
+    }
+
     for skill in &sorted {
         let dir = out_dir.join(&skill.name);
         fs::create_dir_all(&dir)
@@ -560,6 +605,12 @@ pub fn write_outputs(
         }
         fs::write(out_dir.join("rejected.jsonl"), rejected)
             .map_err(|e| format!("cannot write rejected.jsonl: {e}"))?;
+    } else {
+        match fs::remove_file(out_dir.join("rejected.jsonl")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove rejected.jsonl: {e}")),
+        }
     }
     Ok(())
 }
@@ -635,6 +686,113 @@ mod tests {
     use crate::classify::Category;
     use crate::{Commit, NormLine};
     use std::collections::BTreeSet;
+
+    fn test_skill(name: &str, content: &str) -> SkillFile {
+        SkillFile {
+            name: name.to_string(),
+            content: content.to_string(),
+            confidence: 0.5,
+            stability: 0.5,
+            last_verified: "2026-01-01".to_string(),
+            sources: format!("{SOURCES_SHORT}\naaaaaaa\n"),
+        }
+    }
+
+    fn temp_output_dir(tag: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "toishi-emit-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rewriting_with_no_skills_removes_stale_skill_dirs() {
+        let out = temp_output_dir("empty-rewrite");
+        write_outputs(&out, &[test_skill("alpha-skill", "alpha\n")], &[]).unwrap();
+        assert!(out.join("alpha-skill/SKILL.md").exists());
+
+        write_outputs(&out, &[], &[]).unwrap();
+
+        assert!(!out.join("alpha-skill").exists());
+        assert_eq!(
+            std::fs::read_to_string(out.join("registry.jsonl")).unwrap(),
+            ""
+        );
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn empty_rejections_remove_stale_rejected_file() {
+        let out = temp_output_dir("rejected-cleanup");
+        let rejection = Rejection {
+            candidate: "bad-candidate".to_string(),
+            reason: "blocklist match".to_string(),
+        };
+        write_outputs(&out, &[], &[rejection]).unwrap();
+        assert!(out.join("rejected.jsonl").exists());
+
+        write_outputs(&out, &[], &[]).unwrap();
+
+        assert!(!out.join("rejected.jsonl").exists());
+        write_outputs(&out, &[], &[]).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn rewrite_preserves_unrelated_entries_and_overwrites_current_skills() {
+        let out = temp_output_dir("preserve");
+        write_outputs(
+            &out,
+            &[
+                test_skill("keep-skill", "old\n"),
+                test_skill("stale-skill", "stale\n"),
+            ],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(out.join("notes.txt"), "keep me\n").unwrap();
+        let plain = out.join("plain-folder");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("note.txt"), "not a skill\n").unwrap();
+        let invalid = out.join("Invalid_Name");
+        std::fs::create_dir_all(&invalid).unwrap();
+        std::fs::write(invalid.join("SKILL.md"), "not toishi output\n").unwrap();
+        let manifest_only = out.join("manifest-only");
+        std::fs::create_dir_all(&manifest_only).unwrap();
+        std::fs::write(manifest_only.join(SOURCES_FILE), "stale manifest\n").unwrap();
+
+        write_outputs(&out, &[test_skill("keep-skill", "new\n")], &[]).unwrap();
+
+        assert!(!out.join("stale-skill").exists());
+        assert!(!manifest_only.exists());
+        assert_eq!(
+            std::fs::read_to_string(out.join("keep-skill/SKILL.md")).unwrap(),
+            "new\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("notes.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(plain.join("note.txt")).unwrap(),
+            "not a skill\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(invalid.join("SKILL.md")).unwrap(),
+            "not toishi output\n"
+        );
+        let registry = std::fs::read_to_string(out.join("registry.jsonl")).unwrap();
+        assert!(registry.contains("keep-skill"));
+        assert!(!registry.contains("stale-skill"));
+        std::fs::remove_dir_all(&out).unwrap();
+    }
 
     #[test]
     fn slugify_rules() {

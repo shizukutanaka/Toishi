@@ -398,6 +398,34 @@ fn support_threshold_is_configurable() {
 }
 
 #[test]
+fn remining_same_output_removes_stale_skill() {
+    let base = temp_dir("remining");
+    let repo = base.join("repo");
+    build_pattern_repo(&repo);
+    let out = base.join("out");
+
+    let first = run_mine(&repo, &out, &["--support", "2"]);
+    assert!(
+        first.status.success(),
+        "first mine failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let skill_dir = out.join("raise-timeout-and-retries");
+    assert!(skill_dir.join("SKILL.md").exists());
+
+    let second = run_mine(&repo, &out, &["--support", "99"]);
+    assert!(
+        second.status.success(),
+        "second mine failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    assert!(!skill_dir.exists());
+    assert_eq!(fs::read_to_string(out.join("registry.jsonl")).unwrap(), "");
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
 fn usage_errors_exit_2() {
     let result = Command::new(env!("CARGO_BIN_EXE_toishi"))
         .args(["mine"])
