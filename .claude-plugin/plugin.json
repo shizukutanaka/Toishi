@@ -1,0 +1,17 @@
+{
+  "name": "toishi",
+  "version": "0.2.0",
+  "description": "Mine verified human git commits into deterministic Agent Skills (SKILL.md) on commit or session end.",
+  "author": {
+    "name": "shizukutanaka"
+  },
+  "repository": "https://github.com/shizukutanaka/Toishi",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "git",
+    "mining",
+    "skills",
+    "deterministic"
+  ]
+}

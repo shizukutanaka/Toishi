@@ -53,12 +53,18 @@ metadata, and the binary talks only to your local repositories.
 
 ```console
 # Mine a repository (default: patterns need >= 3 commits)
-toishi mine --repo <path> [--out <dir>] [--support <n>]
+toishi mine --repo <path> [--out <dir>] [--support <n>] [--diff-mode line|ast] [--stale-days <n>] [--llm-cmd <cmd>]
 
 # Pool recurring changes across explicitly selected local repositories
 toishi mine --repo ~/src/app-one --repo ~/src/app-two --out ./toishi-out
 
-# Show what was mined
+# Structural / AST diffing (handles renamed variables, multi-line splits, moved code)
+toishi mine --repo ~/src/myproject --diff-mode ast
+
+# Optional, explicitly-labeled local-LLM description refinement (stdin -> stdout)
+toishi mine --repo ~/src/myproject --llm-cmd "ollama run llama3.2"
+
+# Show what was mined (including staleness status)
 toishi list [--out <dir>]
 
 # Reproduce one generated skill from the recorded commits (read-only)
@@ -140,25 +146,47 @@ found 18 distinct change patterns; 0 met support >= 3
   limits (homoglyphs, encodings); see `spec.md` §4. Review emitted
   skills before adopting them.
 
+## Claude Code Plugin
+
+This repository ships as a Claude Code plugin (`.claude-plugin/plugin.json` +
+`hooks/hooks.json` + `hooks/toishi-hook.sh`) with `PostToolUse` (after `git
+commit`) and `Stop` hooks. The hook tracks `.git/toishi-last-head` so it only
+re-mines when `HEAD` changes, and writes emitted skills to `toishi-out/` (or
+`$TOISHI_OUT`) for owner review without modifying existing files.
+
+```console
+$ claude --plugin-dir /path/to/Toishi
+```
+
+Hook behavior can be tuned with `TOISHI_BIN`, `TOISHI_OUT`, `TOISHI_SUPPORT`,
+`TOISHI_DIFF_MODE`, `TOISHI_STALE_DAYS`, and `TOISHI_LLM_CMD`.
+
 ## Limitations
 
 - **Sparse histories yield few or zero skills.** This is expected on
   small repositories; combine compatible local repositories, lower
-  `--support`, or wait for history to accrue.
-- **Line diffs, not ASTs.** Renamed identifiers and moved code can
-  split a pattern. tree-sitter AST diffing is planned (v0.2).
+  `--support`, use `--diff-mode ast`, or wait for history to accrue.
+- **Zero-dependency structural diff.** `--diff-mode ast` uses a
+  stdlib-only language-aware structural parser (alpha-renaming, comment
+  stripping, balanced-delimiter joining, and code-motion cancellation)
+  rather than C-linked tree-sitter grammars, preserving the zero-dependency
+  supply chain.
 - **Classification is heuristic** outside Conventional Commits repos
   (EN/JA keyword fallback).
-- **Confidence is a frequency prior** (`support / (support + 2)`) in
-  v0.1; source replay does not change the confidence score.
+- **Confidence is a frequency prior** (`support / (support + 2)`), decayed
+  on breaking dependency bumps (`0.5×`) or repo-relative inactivity
+  (`0.75×`, configurable via `--stale-days`). Source replay does not alter
+  confidence.
 
-## Roadmap
+## Status
 
-- **v0.1.x** — Claude Code plugin + PostToolUse/Stop hook distribution;
-  event-driven staleness (dependency major bumps).
-- **v0.2** — cross-repository mining and `verify` (implemented); tree-sitter
-  AST diffs; optional, explicitly-labeled local-LLM description
-  refinement (deterministic core remains the default).
+All v0.1.x and v0.2 roadmap items are implemented:
+- Cross-repository mining and `verify` source replay
+- Claude Code plugin + `PostToolUse`/`Stop` hook distribution
+- Event-driven staleness (major / `0.x` minor dependency bumps in `Cargo.toml`,
+  `package.json`, `go.mod`, `pyproject.toml`) + repo-relative inactivity decay
+- Zero-dependency structural AST diff mode (`--diff-mode ast`)
+- Optional, explicitly-labeled local-LLM description refinement (`--llm-cmd`)
 
 The full specification lives in [`spec.md`](spec.md).
 

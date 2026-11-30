@@ -1,0 +1,28 @@
+{
+  "description": "Run Toishi mining automatically after git commits (PostToolUse) and at session end (Stop), gated on HEAD changes.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/toishi-hook.sh post-tool-use",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/toishi-hook.sh stop",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

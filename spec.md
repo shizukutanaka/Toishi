@@ -142,25 +142,26 @@ Candidates rejected by the security gate (§4) are recorded in
 `rejected.jsonl` as `{"candidate": "...", "reason": "..."}` and also
 printed in the run report.
 
-## 3. Confidence lifecycle (scope for v0.1)
+## 3. Confidence lifecycle & staleness
 
-- **Initial value** (the only lifecycle stage v0.1 implements):
+- **Initial value**:
   `confidence = support / (support + 2)`, printed with three decimals.
   `stability` starts at the same value; `usage_count` and `success_rate`
-  start at 0. The formula is deterministic and documented here; it is a
-  frequency prior, nothing more.
-- **Not in v0.1** (planned, v0.1.x/v0.2): time-based decay and
-  event-driven invalidation. Source replay (`verify`) does not update
-  confidence or `last_verified`.
-
-Design note (review H-4): FSRS-style forgetting curves model human
-memory, whose decay is continuous. Code-pattern staleness is instead
-driven by discrete events (dependency major bumps, API deprecations,
-framework migrations). When decay is added, it will therefore pair a
-slow time component with **event-driven invalidation**: a major-version
-bump in `Cargo.toml` / `package.json` diffs marks dependent skills
-stale. v0.1 deliberately ships neither rather than shipping a
-time-only model that would falsely stale stable patterns.
+  start at 0.
+- **Event-driven invalidation (implemented)**:
+  `mine` scans dependency manifest diffs (`Cargo.toml`, `package.json`,
+  `go.mod`, `pyproject.toml`) for breaking SemVer bumps (major version
+  increases, or `0.x` minor version increases). When a breaking bump occurs
+  after a skill's `last_verified` commit timestamp in a manifest covering the
+  skill's paths, the skill is marked `"stale":true` in `registry.jsonl` with
+  its `stale_reason` and its confidence is decayed by `0.5×` (floored at `0.100`).
+- **Deterministic inactivity decay (implemented)**:
+  Measured strictly against the repository's newest commit timestamp (never
+  wall-clock time). If a skill has not recurred for `--stale-days` days
+  (default `365`; `0` disables), it is marked `"stale":true` and decayed by
+  `0.75×` (floored at `0.100`).
+- Source replay (`verify`) does not modify `registry.jsonl`, confidence, or
+  `last_verified`.
 
 ## 4. Security gate
 
@@ -199,13 +200,19 @@ silently.
 ## 5. CLI and exit codes
 
 ```
-toishi mine --repo <path> [--repo <path> ...] [--out <dir>] [--support <n>]
+toishi mine --repo <path> [--repo <path> ...] [--out <dir>] [--support <n>] [--diff-mode line|ast] [--stale-days <n>] [--llm-cmd <cmd>]
 toishi list [--out <dir>]
 toishi verify <skill> --repo <path> [--repo <path> ...] [--out <dir>]
 ```
 
-`--out` defaults to `toishi-out`. `list` reads `<out>/registry.jsonl`
-and prints the recorded skills.
+`--out` defaults to `toishi-out`. `--diff-mode` defaults to `line` (v0.1
+behavior); `ast` enables zero-dependency structural normalization (comment
+stripping, balanced-delimiter joining, identifier alpha-renaming `⟨I0⟩`, and
+code-motion cancellation), recorded in `sources.txt` (`toishi-sources-v2`).
+`--llm-cmd` optionally refines descriptions via a user-supplied local CLI
+command (`stdin` -> `stdout`), passing output through the security gate and
+labeling refined skills with `description_source: local-llm`. `list` reads
+`<out>/registry.jsonl` and prints the recorded skills and staleness status.
 
 When mining multiple repository paths, source references in `SKILL.md`
 use full commit IDs. Repository paths are not embedded in the artifacts.
@@ -243,11 +250,11 @@ runs on a fixture repository.
 
 ## 7. Distribution
 
-v0.1 ships as a standalone CLI binary (build with `cargo build
---release`; no runtime dependencies beyond a `git` binary on `PATH`).
-Planned for v0.1.x (review M-3): packaging as a Claude Code plugin with
-PostToolUse/Stop hooks so mining can run automatically at session end,
-matching how the 2026 ecosystem discovers tools.
+Toishi ships both as a standalone zero-dependency CLI binary (`cargo build
+--release`; only `git` on `PATH` required) and as a Claude Code plugin
+(`.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/toishi-hook.sh`)
+providing `PostToolUse` (on `git commit`) and `Stop` hooks gated on `HEAD`
+changes.
 
 ## 8. Competitive boundary
 
@@ -267,11 +274,10 @@ sampled skills are prompt-sensitive); starting from commits a human
 verified is Toishi's answer. Toishi never modifies anything on its own:
 it emits files for the owner to review and adopt.
 
-## 9. Roadmap (post-v0.1)
+## 9. Post-v0.1 capabilities (implemented)
 
-- v0.1.x: plugin/hook distribution; event-driven invalidation.
-- v0.2: cross-repository mining and source replay with `verify` (implemented);
-  tree-sitter AST diffs (line diffs break
-  under identifier renames and code motion — review H-1); optional,
-  explicitly-labeled local-LLM description refinement (the deterministic
-  core stays the default).
+- **Plugin/hook distribution**: `.claude-plugin/plugin.json` + `hooks/hooks.json` + `hooks/toishi-hook.sh` (`PostToolUse` / `Stop`).
+- **Event-driven invalidation & expiry**: breaking dependency bumps in `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, plus repo-relative `--stale-days` decay.
+- **Cross-repository mining and `verify`**: implemented with full commit IDs and source manifests (`toishi-sources-v1` / `toishi-sources-v2`).
+- **Structural AST diff (`--diff-mode ast`)**: zero-dependency language-aware tokenization, comment stripping, balanced statement joining, alpha-renaming, and code-motion cancellation.
+- **Optional local-LLM description refinement (`--llm-cmd`)**: opt-in local CLI refinement, security-gate checked, explicitly labeled `description_source: local-llm` (deterministic core remains default).

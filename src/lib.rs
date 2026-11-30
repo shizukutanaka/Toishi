@@ -11,12 +11,15 @@
 //!   byte-identical output. Wall-clock time is never used in output.
 //! - zero-dependency: the Rust standard library is the entire supply chain.
 
+pub mod ast;
 pub mod classify;
 pub mod cluster;
 pub mod collect;
 pub mod emit;
+pub mod llm;
 pub mod normalize;
 pub mod sanitize;
+pub mod staleness;
 
 use std::collections::BTreeSet;
 
