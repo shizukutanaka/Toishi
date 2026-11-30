@@ -200,6 +200,61 @@ pub fn check_repository(repo: &Path) -> Result<(), String> {
     run_git(repo, &["rev-parse", "--git-dir"]).map(|_| ())
 }
 
+/// Collect commits that modify dependency manifest files (`Cargo.toml`,
+/// `package.json`, `go.mod`, `pyproject.toml`) along with their diffs.
+pub fn collect_manifest_commits(
+    repo: &Path,
+) -> Result<Vec<crate::staleness::ManifestCommit>, String> {
+    if !repo.is_dir() {
+        return Err(format!(
+            "repository path does not exist: {}",
+            repo.display()
+        ));
+    }
+    let mut args = vec![
+        "log",
+        "--format=%x1e%H%x1f%ct",
+        "-p",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--",
+    ];
+    args.extend_from_slice(&crate::staleness::MANIFEST_PATHSPECS);
+    let out = run_git(repo, &args)?;
+    let mut commits = Vec::new();
+    for record in out.split('\u{1e}') {
+        let record = record.trim_start_matches('\n');
+        if record.is_empty() {
+            continue;
+        }
+        let Some((header, diff_body)) = record.split_once('\n') else {
+            continue;
+        };
+        let mut fields = header.splitn(2, '\u{1f}');
+        let hash = fields.next().unwrap_or("").trim().to_string();
+        let ts = fields
+            .next()
+            .unwrap_or("0")
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0);
+        if hash.is_empty() {
+            continue;
+        }
+        let lines = parse_diff(diff_body);
+        if !lines.is_empty() {
+            commits.push(crate::staleness::ManifestCommit {
+                hash,
+                timestamp: ts,
+                lines,
+            });
+        }
+    }
+    Ok(commits)
+}
+
 pub fn collect_source(repo: &Path, id: &str) -> Result<Option<Commit>, String> {
     if !matches!(id.len(), 40 | 64) || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid source commit ID".to_string());

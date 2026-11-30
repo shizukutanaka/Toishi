@@ -16,9 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use toishi::ast::{self, DiffMode};
 use toishi::classify::Category;
 use toishi::cluster::{self, DEFAULT_SUPPORT};
-use toishi::{collect, emit, normalize, sanitize, Commit, CommitPattern, NormLine};
+use toishi::staleness::{self, DEFAULT_STALE_DAYS};
+use toishi::{collect, emit, llm, normalize, sanitize, Commit, CommitPattern, NormLine};
 
 mod verify;
 
@@ -28,7 +30,7 @@ const USAGE: &str = "\
 Toishi — mine verified human git commits into Agent Skills.
 
 USAGE:
-    toishi mine --repo <path> [--repo <path> ...] [--out <dir>] [--support <n>]
+    toishi mine --repo <path> [--repo <path> ...] [--out <dir>] [--support <n>] [--diff-mode line|ast] [--stale-days <n>] [--llm-cmd <cmd>]
     toishi list [--out <dir>]
     toishi verify <skill> --repo <path> [--repo <path> ...] [--out <dir>]
     toishi --help
@@ -39,9 +41,12 @@ COMMANDS:
     verify  Rebuild a skill from its recorded source commits without writing files.
 
 OPTIONS:
-    --repo <path>    Local repository for mine or verify (required, repeatable).
-    --out <dir>      Output directory (default: toishi-out).
-    --support <n>    Minimum commits per pattern for mine (default: 3).
+    --repo <path>          Local repository for mine or verify (required, repeatable).
+    --out <dir>            Output directory (default: toishi-out).
+    --support <n>          Minimum commits per pattern for mine (default: 3).
+    --diff-mode <mode>     Diff normalization: 'line' (default) or 'ast' (structural).
+    --stale-days <n>       Inactivity days (relative to repo HEAD) before marking stale (default: 365; 0 disables).
+    --llm-cmd <cmd>        Optional local CLI command to refine descriptions (stdin -> stdout; explicitly labeled).
 
 EXIT CODES:
     0  success (a zero-skill result is success, with the reason reported)
@@ -81,6 +86,9 @@ struct Options {
     repos: BTreeSet<PathBuf>,
     out: PathBuf,
     support: usize,
+    diff_mode: DiffMode,
+    stale_days: u64,
+    llm_cmd: Option<String>,
 }
 
 fn parse_options(args: &[String], command: &str) -> Result<Options, String> {
@@ -88,6 +96,9 @@ fn parse_options(args: &[String], command: &str) -> Result<Options, String> {
         repos: BTreeSet::new(),
         out: PathBuf::from(DEFAULT_OUT),
         support: DEFAULT_SUPPORT,
+        diff_mode: DiffMode::Line,
+        stale_days: DEFAULT_STALE_DAYS,
+        llm_cmd: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -113,6 +124,27 @@ fn parse_options(args: &[String], command: &str) -> Result<Options, String> {
                 }
                 opts.support = n;
             }
+            "--diff-mode" if command == "mine" => {
+                i += 1;
+                let value = args.get(i).ok_or("--diff-mode requires a value")?;
+                opts.diff_mode = DiffMode::parse(value)?;
+            }
+            "--stale-days" if command == "mine" => {
+                i += 1;
+                let value = args.get(i).ok_or("--stale-days requires a value")?;
+                let n: u64 = value.parse().map_err(|_| {
+                    format!("--stale-days must be a non-negative integer, got '{value}'")
+                })?;
+                opts.stale_days = n;
+            }
+            "--llm-cmd" if command == "mine" => {
+                i += 1;
+                let value = args.get(i).ok_or("--llm-cmd requires a value")?;
+                if value.trim().is_empty() {
+                    return Err("--llm-cmd must not be empty".to_string());
+                }
+                opts.llm_cmd = Some(value.clone());
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -131,7 +163,14 @@ fn cmd_mine(args: &[String]) -> u8 {
             return 2;
         }
     };
-    match mine(&opts.repos, &opts.out, opts.support) {
+    match mine(
+        &opts.repos,
+        &opts.out,
+        opts.support,
+        opts.diff_mode,
+        opts.stale_days,
+        opts.llm_cmd.as_deref(),
+    ) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
@@ -140,7 +179,7 @@ fn cmd_mine(args: &[String]) -> u8 {
     }
 }
 
-fn normalize_patterns(commits: &[Commit]) -> (Vec<CommitPattern>, usize) {
+fn normalize_patterns(commits: &[Commit], diff_mode: DiffMode) -> (Vec<CommitPattern>, usize) {
     let mut order: Vec<usize> = commits
         .iter()
         .enumerate()
@@ -156,25 +195,33 @@ fn normalize_patterns(commits: &[Commit]) -> (Vec<CommitPattern>, usize) {
     let mut redacted_lines = 0usize;
     for &idx in &order {
         let commit = &commits[idx];
-        let mut lines: Vec<NormLine> = Vec::new();
-        let mut fps = BTreeSet::new();
-        for dl in &commit.lines {
-            let (clean, was_redacted) = sanitize::sanitize_line(&dl.text);
-            if was_redacted {
-                redacted_lines += 1;
+        let (lines, fps, redacted) = match diff_mode {
+            DiffMode::Line => {
+                let mut lines: Vec<NormLine> = Vec::new();
+                let mut fps = BTreeSet::new();
+                let mut redacted = 0usize;
+                for dl in &commit.lines {
+                    let (clean, was_redacted) = sanitize::sanitize_line(&dl.text);
+                    if was_redacted {
+                        redacted += 1;
+                    }
+                    if let Some(normalized) = normalize::normalize_line(&clean) {
+                        let key = format!("{}{}", dl.sign, normalized);
+                        let fp = normalize::fingerprint(&key);
+                        fps.insert(fp);
+                        lines.push(NormLine {
+                            sign: dl.sign,
+                            path: dl.path.clone(),
+                            text: normalized,
+                            fingerprint: fp,
+                        });
+                    }
+                }
+                (lines, fps, redacted)
             }
-            if let Some(normalized) = normalize::normalize_line(&clean) {
-                let key = format!("{}{}", dl.sign, normalized);
-                let fp = normalize::fingerprint(&key);
-                fps.insert(fp);
-                lines.push(NormLine {
-                    sign: dl.sign,
-                    path: dl.path.clone(),
-                    text: normalized,
-                    fingerprint: fp,
-                });
-            }
-        }
+            DiffMode::Ast => ast::normalize_commit_ast(&commit.lines),
+        };
+        redacted_lines += redacted;
         patterns.push(CommitPattern {
             commit_index: idx,
             fingerprints: fps,
@@ -185,21 +232,44 @@ fn normalize_patterns(commits: &[Commit]) -> (Vec<CommitPattern>, usize) {
 }
 
 /// The mining pipeline. Returns the process exit code.
-fn mine(repos: &BTreeSet<PathBuf>, out: &Path, support: usize) -> Result<u8, String> {
+fn mine(
+    repos: &BTreeSet<PathBuf>,
+    out: &Path,
+    support: usize,
+    diff_mode: DiffMode,
+    stale_days: u64,
+    llm_cmd: Option<&str>,
+) -> Result<u8, String> {
     let mut unique = BTreeMap::<String, Commit>::new();
+    let mut manifest_commits = BTreeMap::<String, staleness::ManifestCommit>::new();
     for repo in repos {
         let history = collect::collect(repo).map_err(|err| format!("{}: {err}", repo.display()))?;
         for commit in history {
             unique.entry(commit.hash.clone()).or_insert(commit);
         }
+        let manifests = collect::collect_manifest_commits(repo)
+            .map_err(|err| format!("{}: {err}", repo.display()))?;
+        for mc in manifests {
+            manifest_commits.entry(mc.hash.clone()).or_insert(mc);
+        }
     }
     let commits: Vec<Commit> = unique.into_values().collect();
     let total = commits.len();
-    let (patterns, redacted_lines) = normalize_patterns(&commits);
+    let repo_head_ts = commits.iter().map(|c| c.timestamp).max().unwrap_or(0);
+    let manifest_list: Vec<staleness::ManifestCommit> = manifest_commits.into_values().collect();
+    let dep_bumps = staleness::detect_dep_bumps(&manifest_list);
+    let (patterns, redacted_lines) = normalize_patterns(&commits, diff_mode);
 
     let clusters = cluster::cluster(&patterns);
     let cands = cluster::candidates(&clusters, support);
-    let (skills, rejections) = emit::build_skills(&cands, &commits, &patterns, repos.len() > 1);
+    let (mut skills, rejections) =
+        emit::build_skills_with_mode(&cands, &commits, &patterns, repos.len() > 1, diff_mode);
+    emit::apply_staleness(&mut skills, &dep_bumps, repo_head_ts, stale_days);
+    if let Some(cmd) = llm_cmd {
+        for warning in llm::refine_skills(&mut skills, cmd) {
+            eprintln!("warning: {warning}");
+        }
+    }
     emit::write_outputs(out, &skills, &rejections)?;
 
     // Report. Everything printed is derived from the repository and the
@@ -272,10 +342,14 @@ fn mine(repos: &BTreeSet<PathBuf>, out: &Path, support: usize) -> Result<u8, Str
     }
 
     println!("emitted {} skill(s) to {}", skills.len(), out.display());
-    let mut names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-    names.sort_unstable();
-    for name in names {
-        println!("  - {name}");
+    let mut sorted_skills: Vec<&emit::SkillFile> = skills.iter().collect();
+    sorted_skills.sort_by(|a, b| a.name.cmp(&b.name));
+    for skill in sorted_skills {
+        if let Some(reason) = &skill.stale_reason {
+            println!("  - {} [stale: {reason}]", skill.name);
+        } else {
+            println!("  - {}", skill.name);
+        }
     }
     Ok(0)
 }
@@ -305,19 +379,24 @@ fn cmd_list(args: &[String]) -> u8 {
         return 0;
     }
     println!(
-        "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8}",
-        "SKILL", "CONFIDENCE", "LAST VERIFIED", "STABILITY", "USED", "SUCCESS"
+        "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",
+        "SKILL", "CONFIDENCE", "LAST VERIFIED", "STABILITY", "USED", "SUCCESS", "STATUS"
     );
     for entry in &entries {
+        let status = if entry.stale { "stale" } else { "fresh" };
         println!(
-            "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8}",
+            "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",
             entry.skill,
             entry.confidence,
             entry.last_verified,
             entry.stability,
             entry.usage_count,
-            entry.success_rate
+            entry.success_rate,
+            status
         );
+        if let Some(reason) = &entry.stale_reason {
+            println!("    stale reason: {reason}");
+        }
     }
     println!("{} skill(s)", entries.len());
     0

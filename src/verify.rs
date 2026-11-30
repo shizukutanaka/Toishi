@@ -1,5 +1,6 @@
 use std::fs;
 
+use toishi::ast::DiffMode;
 use toishi::{cluster, collect, emit};
 
 use super::{normalize_patterns, parse_options, Options};
@@ -18,8 +19,15 @@ pub(super) fn run(args: &[String]) -> u8 {
         }
     };
     match verify(name, &opts) {
-        Ok(count) => {
-            println!("verified {name}: reproduced SKILL.md from {count} source commits");
+        Ok((count, llm_labeled)) => {
+            if llm_labeled {
+                println!(
+                    "verified {name}: reproduced deterministic pattern from {count} source commits \
+                     (description is labeled local-llm)"
+                );
+            } else {
+                println!("verified {name}: reproduced SKILL.md from {count} source commits");
+            }
             0
         }
         Err(err) => {
@@ -29,7 +37,7 @@ pub(super) fn run(args: &[String]) -> u8 {
     }
 }
 
-fn verify(name: &str, opts: &Options) -> Result<usize, String> {
+fn verify(name: &str, opts: &Options) -> Result<(usize, bool), String> {
     let dir = opts.out.join(name);
     let source_path = dir.join(emit::SOURCES_FILE);
     let source = fs::read_to_string(&source_path).map_err(|err| {
@@ -40,7 +48,7 @@ fn verify(name: &str, opts: &Options) -> Result<usize, String> {
         };
         format!("cannot read {}: {err}{hint}", source_path.display())
     })?;
-    let (full_source_ids, ids) = parse_sources(&source)?;
+    let (full_source_ids, diff_mode, ids) = parse_sources(&source)?;
     let skill_path = dir.join("SKILL.md");
     let actual = fs::read(&skill_path)
         .map_err(|err| format!("cannot read {}: {err}", skill_path.display()))?;
@@ -63,7 +71,7 @@ fn verify(name: &str, opts: &Options) -> Result<usize, String> {
                 .ok_or_else(|| format!("source commit {id} not found in supplied repositories"))?,
         );
     }
-    let (patterns, _) = normalize_patterns(&commits);
+    let (patterns, _) = normalize_patterns(&commits, diff_mode);
     let clusters = cluster::cluster(&patterns);
     let [matched] = clusters.as_slice() else {
         return Err("source commits do not form a single mined pattern".to_string());
@@ -71,19 +79,75 @@ fn verify(name: &str, opts: &Options) -> Result<usize, String> {
     if matched.support() != commits.len() {
         return Err("not every source commit contributes to the mined pattern".to_string());
     }
-    let expected = emit::replay_skill(name, matched, &commits, &patterns, full_source_ids)?;
-    if expected.as_bytes() != actual {
-        return Err("SKILL.md does not match the replayed source commits".to_string());
+    let expected = emit::replay_skill(
+        name,
+        matched,
+        &commits,
+        &patterns,
+        full_source_ids,
+        diff_mode,
+    )?;
+    if expected.as_bytes() == actual {
+        return Ok((commits.len(), false));
     }
-    Ok(commits.len())
+    // If the on-disk skill explicitly labels its description as `local-llm`,
+    // verify that the frontmatter `name:` and the entire deterministic body match.
+    if let Ok(actual_str) = std::str::from_utf8(&actual) {
+        if matches_with_local_llm_description(actual_str, &expected) {
+            return Ok((commits.len(), true));
+        }
+    }
+    Err("SKILL.md does not match the replayed source commits".to_string())
 }
 
-fn parse_sources(source: &str) -> Result<(bool, Vec<&str>), String> {
+fn split_frontmatter(doc: &str) -> Option<(&str, &str)> {
+    let rest = doc.strip_prefix("---\n")?;
+    let end = rest.find("\n---\n")?;
+    Some((&rest[..end], &rest[end + 5..]))
+}
+
+fn matches_with_local_llm_description(actual: &str, expected: &str) -> bool {
+    let (Some((actual_fm, actual_body)), Some((expected_fm, expected_body))) =
+        (split_frontmatter(actual), split_frontmatter(expected))
+    else {
+        return false;
+    };
+    if actual_body != expected_body {
+        return false;
+    }
+    let has_llm_label = actual_fm
+        .lines()
+        .any(|l| l == format!("description_source: {}", toishi::llm::LOCAL_LLM_SOURCE));
+    if !has_llm_label {
+        return false;
+    }
+    let actual_name = actual_fm.lines().find(|l| l.starts_with("name: "));
+    let expected_name = expected_fm.lines().find(|l| l.starts_with("name: "));
+    actual_name.is_some() && actual_name == expected_name
+}
+
+fn parse_sources(source: &str) -> Result<(bool, DiffMode, Vec<&str>), String> {
     let mut lines = source.lines();
-    let full_source_ids = match lines.next() {
-        Some(emit::SOURCES_SHORT) => false,
-        Some(emit::SOURCES_FULL) => true,
-        _ => return Err("unsupported source manifest format".to_string()),
+    let header = lines
+        .next()
+        .ok_or_else(|| "unsupported source manifest format".to_string())?;
+    let (full_source_ids, diff_mode) = match header {
+        emit::SOURCES_SHORT => (false, DiffMode::Line),
+        emit::SOURCES_FULL => (true, DiffMode::Line),
+        other => {
+            let parts: Vec<&str> = other.split_whitespace().collect();
+            if parts.len() != 3 || parts[0] != emit::SOURCES_V2_PREFIX {
+                return Err("unsupported source manifest format".to_string());
+            }
+            let full = match parts[1] {
+                "short" => false,
+                "full" => true,
+                _ => return Err("unsupported source manifest format".to_string()),
+            };
+            let mode = DiffMode::parse(parts[2])
+                .map_err(|_| "unsupported source manifest format".to_string())?;
+            (full, mode)
+        }
     };
     let ids: Vec<_> = lines.collect();
     if ids.is_empty()
@@ -97,5 +161,5 @@ fn parse_sources(source: &str) -> Result<(bool, Vec<&str>), String> {
     {
         return Err("invalid source manifest: expected sorted, unique full commit IDs".to_string());
     }
-    Ok((full_source_ids, ids))
+    Ok((full_source_ids, diff_mode, ids))
 }

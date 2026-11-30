@@ -19,6 +19,7 @@
 //! function `support / (support + 2)` of the support count. `last_verified`
 //! is the newest commit date inside the cluster — never the wall clock.
 
+use crate::ast::DiffMode;
 use crate::classify::Category;
 use crate::cluster::Cluster;
 use crate::{date_from_unix, json_escape, Commit, CommitPattern};
@@ -35,6 +36,25 @@ pub const MAX_BODY_LINES: usize = 40;
 pub const SOURCES_FILE: &str = "sources.txt";
 pub const SOURCES_SHORT: &str = "toishi-sources-v1 short";
 pub const SOURCES_FULL: &str = "toishi-sources-v1 full";
+pub const SOURCES_V2_PREFIX: &str = "toishi-sources-v2";
+
+/// Format the header line for `sources.txt`. Keeps v1 format for default
+/// line mode so v0.1 outputs remain byte-identical.
+pub fn sources_header(full_source_ids: bool, diff_mode: DiffMode) -> String {
+    match diff_mode {
+        DiffMode::Line => {
+            if full_source_ids {
+                SOURCES_FULL.to_string()
+            } else {
+                SOURCES_SHORT.to_string()
+            }
+        }
+        DiffMode::Ast => {
+            let id_mode = if full_source_ids { "full" } else { "short" };
+            format!("{SOURCES_V2_PREFIX} {id_mode} {}", diff_mode.as_str())
+        }
+    }
+}
 
 /// Initial confidence for a skill with the given support:
 /// `support / (support + 2)` — 0.5 at support 2, 0.6 at 3, 0.8 at 8,
@@ -52,6 +72,11 @@ pub struct SkillFile {
     pub confidence: f64,
     pub stability: f64,
     pub last_verified: String,
+    pub last_ts: i64,
+    pub paths: BTreeSet<String>,
+    pub stale: bool,
+    pub stale_reason: Option<String>,
+    pub description_source: Option<String>,
     pub sources: String,
 }
 
@@ -137,15 +162,31 @@ fn imperative_phrase(members: &[&Commit]) -> String {
         .unwrap_or_else(|| "recurring change".to_string())
 }
 
+/// Strip `⟨...⟩` placeholders before scanning for real identifier tokens.
+fn strip_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_placeholder = false;
+    for c in text.chars() {
+        if c == '⟨' {
+            in_placeholder = true;
+            out.push(' ');
+        } else if c == '⟩' {
+            in_placeholder = false;
+            out.push(' ');
+        } else if !in_placeholder {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Identifier-like tokens from normalized lines, most frequent first.
 fn top_identifiers(patterns: &[&CommitPattern], limit: usize) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     for pattern in patterns {
         for line in &pattern.lines {
-            for token in line
-                .text
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            {
+            let clean = strip_placeholders(&line.text);
+            for token in clean.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
                 if token.chars().count() >= 3
                     && token.chars().any(|c| c.is_ascii_alphabetic())
                     && !token.starts_with(|c: char| c.is_ascii_digit())
@@ -267,6 +308,8 @@ struct Draft {
     body: String,
     support: usize,
     last_verified: String,
+    last_ts: i64,
+    paths: BTreeSet<String>,
     category: Category,
 }
 
@@ -276,6 +319,7 @@ fn build_draft(
     commits: &[Commit],
     patterns_by_commit: &BTreeMap<usize, &CommitPattern>,
     full_source_ids: bool,
+    diff_mode: DiffMode,
 ) -> Draft {
     let members: Vec<&Commit> = cluster.members.iter().map(|&i| &commits[i]).collect();
     let patterns: Vec<&CommitPattern> = cluster
@@ -295,6 +339,10 @@ fn build_draft(
     let support = cluster.support();
     let last_ts = members.iter().map(|c| c.timestamp).max().unwrap_or(0);
     let last_verified = date_from_unix(last_ts);
+    let paths: BTreeSet<String> = patterns
+        .iter()
+        .flat_map(|p| p.lines.iter().map(|l| l.path.clone()))
+        .collect();
 
     // Skill name: slug of the imperative phrase; fall back to the top
     // identifier, then to a fingerprint-derived name.
@@ -320,9 +368,16 @@ fn build_draft(
     let mut body_lines: Vec<String> = Vec::new();
     body_lines.push(format!("# {title}"));
     body_lines.push(String::new());
+    let legend = match diff_mode {
+        DiffMode::Line => {
+            "Literals are normalized: `⟨S⟩` = string, `⟨N⟩` = number, `⟨R⟩` = redacted secret."
+        }
+        DiffMode::Ast => {
+            "Structural AST diff; normalized: `⟨S⟩` = string, `⟨N⟩` = number, `⟨I0⟩` = identifier, `⟨R⟩` = redacted secret."
+        }
+    };
     body_lines.push(format!(
-        "Mined by Toishi from {support} verified human commits (category: {}). \
-         Literals are normalized: `⟨S⟩` = string, `⟨N⟩` = number, `⟨R⟩` = redacted secret.",
+        "Mined by Toishi from {support} verified human commits (category: {}). {legend}",
         category.label()
     ));
     body_lines.push(String::new());
@@ -384,6 +439,8 @@ fn build_draft(
         body: body_lines.join("\n") + "\n",
         support,
         last_verified,
+        last_ts,
+        paths,
         category,
     }
 }
@@ -429,9 +486,16 @@ pub fn replay_skill(
     commits: &[Commit],
     patterns: &[CommitPattern],
     full_source_ids: bool,
+    diff_mode: DiffMode,
 ) -> Result<String, String> {
     let patterns_by_commit = patterns.iter().map(|p| (p.commit_index, p)).collect();
-    let draft = build_draft(cluster, commits, &patterns_by_commit, full_source_ids);
+    let draft = build_draft(
+        cluster,
+        commits,
+        &patterns_by_commit,
+        full_source_ids,
+        diff_mode,
+    );
     if let Some(reason) = gate_check(&draft, cluster, commits, &patterns_by_commit) {
         return Err(reason);
     }
@@ -446,6 +510,23 @@ pub fn build_skills(
     patterns: &[CommitPattern],
     full_source_ids: bool,
 ) -> (Vec<SkillFile>, Vec<Rejection>) {
+    build_skills_with_mode(
+        candidate_clusters,
+        commits,
+        patterns,
+        full_source_ids,
+        DiffMode::Line,
+    )
+}
+
+/// Build all skills from candidate clusters using the specified [`DiffMode`].
+pub fn build_skills_with_mode(
+    candidate_clusters: &[Cluster],
+    commits: &[Commit],
+    patterns: &[CommitPattern],
+    full_source_ids: bool,
+    diff_mode: DiffMode,
+) -> (Vec<SkillFile>, Vec<Rejection>) {
     let patterns_by_commit: BTreeMap<usize, &CommitPattern> =
         patterns.iter().map(|p| (p.commit_index, p)).collect();
     let mut skills: Vec<SkillFile> = Vec::new();
@@ -453,7 +534,13 @@ pub fn build_skills(
     let mut used_names: Vec<String> = Vec::new();
 
     for cluster in candidate_clusters {
-        let draft = build_draft(cluster, commits, &patterns_by_commit, full_source_ids);
+        let draft = build_draft(
+            cluster,
+            commits,
+            &patterns_by_commit,
+            full_source_ids,
+            diff_mode,
+        );
         if let Some(reason) = gate_check(&draft, cluster, commits, &patterns_by_commit) {
             rejections.push(Rejection {
                 candidate: draft.base_name.clone(),
@@ -481,22 +568,45 @@ pub fn build_skills(
             .map(|&i| commits[i].hash.as_str())
             .collect();
         ids.sort_unstable();
-        let format = if full_source_ids {
-            SOURCES_FULL
-        } else {
-            SOURCES_SHORT
-        };
-        let sources = format!("{format}\n{}\n", ids.join("\n"));
+        let header = sources_header(full_source_ids, diff_mode);
+        let sources = format!("{header}\n{}\n", ids.join("\n"));
         skills.push(SkillFile {
             name,
             content,
             confidence,
             stability: confidence,
             last_verified: draft.last_verified.clone(),
+            last_ts: draft.last_ts,
+            paths: draft.paths.clone(),
+            stale: false,
+            stale_reason: None,
+            description_source: None,
             sources,
         });
     }
     (skills, rejections)
+}
+
+/// Apply event-driven staleness and repo-relative inactivity rules to built skills.
+pub fn apply_staleness(
+    skills: &mut [SkillFile],
+    dep_bumps: &[crate::staleness::DepBump],
+    repo_head_ts: i64,
+    stale_days: u64,
+) {
+    for skill in skills.iter_mut() {
+        let status = crate::staleness::evaluate_staleness(
+            skill.confidence,
+            skill.last_ts,
+            &skill.paths,
+            dep_bumps,
+            repo_head_ts,
+            stale_days,
+        );
+        skill.stale = status.stale;
+        skill.stale_reason = status.reason;
+        skill.confidence = status.adjusted_confidence;
+    }
 }
 
 /// Format a float with exactly three decimals (deterministic).
@@ -506,14 +616,23 @@ fn fmt3(x: f64) -> String {
 
 /// One registry.jsonl line for a skill.
 pub fn registry_line(skill: &SkillFile) -> String {
-    format!(
-        "{{\"skill\":\"{}\",\"confidence\":{},\"last_verified\":\"{}\",\"stability\":{},\"usage_count\":0,\"success_rate\":{}}}",
+    let mut line = format!(
+        "{{\"skill\":\"{}\",\"confidence\":{},\"last_verified\":\"{}\",\"stability\":{},\"usage_count\":0,\"success_rate\":{},\"stale\":{}",
         json_escape(&skill.name),
         fmt3(skill.confidence),
         json_escape(&skill.last_verified),
         fmt3(skill.stability),
         fmt3(0.0),
-    )
+        skill.stale,
+    );
+    if let Some(reason) = &skill.stale_reason {
+        line.push_str(&format!(",\"stale_reason\":\"{}\"", json_escape(reason)));
+    }
+    if let Some(src) = &skill.description_source {
+        line.push_str(&format!(",\"description_source\":\"{}\"", json_escape(src)));
+    }
+    line.push('}');
+    line
 }
 
 /// One rejected.jsonl line for a gate rejection.
@@ -624,6 +743,9 @@ pub struct RegistryEntry {
     pub stability: String,
     pub usage_count: String,
     pub success_rate: String,
+    pub stale: bool,
+    pub stale_reason: Option<String>,
+    pub description_source: Option<String>,
 }
 
 /// Extract a `"key":"value"` string field from a JSON object line.
@@ -657,6 +779,20 @@ fn extract_number(line: &str, key: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
+/// Extract a `"key":bool` field from a JSON object line.
+fn extract_bool(line: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = line[start..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Parse registry.jsonl content into entries. Malformed lines are skipped.
 pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
     let mut entries = Vec::new();
@@ -672,6 +808,9 @@ pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
             stability: extract_number(line, "stability").unwrap_or_default(),
             usage_count: extract_number(line, "usage_count").unwrap_or_default(),
             success_rate: extract_number(line, "success_rate").unwrap_or_default(),
+            stale: extract_bool(line, "stale").unwrap_or(false),
+            stale_reason: extract_string(line, "stale_reason"),
+            description_source: extract_string(line, "description_source"),
         };
         if !entry.skill.is_empty() {
             entries.push(entry);
@@ -694,6 +833,11 @@ mod tests {
             confidence: 0.5,
             stability: 0.5,
             last_verified: "2026-01-01".to_string(),
+            last_ts: 1_767_225_600,
+            paths: BTreeSet::new(),
+            stale: false,
+            stale_reason: None,
+            description_source: None,
             sources: format!("{SOURCES_SHORT}\naaaaaaa\n"),
         }
     }
@@ -946,6 +1090,11 @@ mod tests {
             confidence: 0.6,
             stability: 0.6,
             last_verified: "2026-01-01".to_string(),
+            last_ts: 1_767_225_600,
+            paths: BTreeSet::new(),
+            stale: true,
+            stale_reason: Some("dependency major bump: serde 1.0 -> 2.0 (2026-02-01)".to_string()),
+            description_source: Some("local-llm".to_string()),
             sources: String::new(),
         };
         let line = registry_line(&skill);
@@ -955,5 +1104,10 @@ mod tests {
         assert_eq!(entries[0].confidence, "0.600");
         assert_eq!(entries[0].last_verified, "2026-01-01");
         assert_eq!(entries[0].usage_count, "0");
+        assert!(entries[0].stale);
+        assert_eq!(
+            entries[0].stale_reason.as_deref(),
+            Some("dependency major bump: serde 1.0 -> 2.0 (2026-02-01)")
+        );
     }
 }
