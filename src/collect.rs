@@ -118,7 +118,54 @@ fn commit_diff(repo: &Path, hash: &str) -> Result<Vec<DiffLine>, String> {
 pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
     let mut current_path = String::new();
+    let mut hunk: Option<HunkState> = None;
     for raw in diff.lines() {
+        let mut hunk_line = false;
+        if let Some(state) = hunk.as_mut() {
+            match raw.as_bytes().first() {
+                Some(b' ') if state.old_remaining > 0 && state.new_remaining > 0 => {
+                    state.old_remaining -= 1;
+                    state.new_remaining -= 1;
+                    hunk_line = true;
+                }
+                Some(b'-') if state.old_remaining > 0 => {
+                    state.old_remaining -= 1;
+                    if !current_path.is_empty() {
+                        lines.push(DiffLine {
+                            sign: '-',
+                            path: current_path.clone(),
+                            text: raw[1..].to_string(),
+                        });
+                    }
+                    hunk_line = true;
+                }
+                Some(b'+') if state.new_remaining > 0 => {
+                    state.new_remaining -= 1;
+                    if !current_path.is_empty() {
+                        lines.push(DiffLine {
+                            sign: '+',
+                            path: current_path.clone(),
+                            text: raw[1..].to_string(),
+                        });
+                    }
+                    hunk_line = true;
+                }
+                Some(b'\\') => {
+                    hunk_line = true;
+                }
+                _ => {}
+            }
+        }
+        if hunk_line {
+            continue;
+        }
+        if hunk.is_some() {
+            hunk = None;
+        }
+        if let Some(state) = parse_hunk_header(raw) {
+            hunk = Some(state);
+            continue;
+        }
         if let Some(rest) = raw.strip_prefix("+++ ") {
             current_path = strip_diff_prefix(rest);
             continue;
@@ -145,6 +192,42 @@ pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
         }
     }
     lines
+}
+
+#[derive(Clone, Copy)]
+struct HunkState {
+    old_remaining: usize,
+    new_remaining: usize,
+}
+
+fn parse_hunk_header(raw: &str) -> Option<HunkState> {
+    let mut parts = raw.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
+    }
+    let old_remaining = parse_hunk_range(parts.next()?, '-')?;
+    let new_remaining = parse_hunk_range(parts.next()?, '+')?;
+    if parts.next()? != "@@" {
+        return None;
+    }
+    Some(HunkState {
+        old_remaining,
+        new_remaining,
+    })
+}
+
+fn parse_hunk_range(range: &str, sign: char) -> Option<usize> {
+    let range = range.strip_prefix(sign)?;
+    let mut fields = range.split(',');
+    fields.next()?.parse::<usize>().ok()?;
+    let count = match fields.next() {
+        Some(count) => count.parse::<usize>().ok()?,
+        None => 1,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(count)
 }
 
 /// Strip the `a/` or `b/` prefix git puts on diff paths. `/dev/null` maps to
@@ -335,5 +418,82 @@ diff --git a/a b/a
 ";
         // Context lines (space prefix) and hunk headers are not collected.
         assert!(parse_diff(diff).is_empty());
+    }
+
+    #[test]
+    fn parse_diff_keeps_removed_line_that_looks_like_header() {
+        let diff = "\
+diff --git a/q.sql b/q.sql
+--- a/q.sql
++++ b/q.sql
+@@ -1,2 +1 @@
+--- foo
+ SELECT 1;
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].sign, '-');
+        assert_eq!(lines[0].text, "-- foo");
+        assert_eq!(lines[0].path, "q.sql");
+    }
+
+    #[test]
+    fn parse_diff_keeps_added_line_that_looks_like_header() {
+        let diff = "\
+diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1 +1,2 @@
+ keep
++++ b/x
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].sign, '+');
+        assert_eq!(lines[0].text, "++ b/x");
+        assert_eq!(lines[0].path, "notes.md");
+    }
+
+    #[test]
+    fn parse_diff_resumes_header_parsing_after_hunk() {
+        let diff = "\
+diff --git a/a b/a
+--- a/a
++++ b/a
+@@ -1 +1 @@
+-old a
++new a
+diff --git a/b b/b
+--- a/b
++++ b/b
+@@ -1 +1 @@
+-old b
++new b
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].path, "a");
+        assert_eq!(lines[1].path, "a");
+        assert_eq!(lines[2].path, "b");
+        assert_eq!(lines[3].path, "b");
+    }
+
+    #[test]
+    fn parse_diff_malformed_hunk_header_falls_back_to_headers() {
+        let diff = "\
+diff --git a/a b/a
+--- a/a
++++ b/a
+@@ malformed
+diff --git a/b b/b
+--- a/b
++++ b/b
++new
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].sign, '+');
+        assert_eq!(lines[0].text, "new");
+        assert_eq!(lines[0].path, "b");
     }
 }
