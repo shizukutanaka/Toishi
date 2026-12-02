@@ -97,15 +97,20 @@ pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("failed to spawn local LLM command: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .map_err(|e| format!("failed to write prompt to local LLM stdin: {e}"))?;
-    }
+    let writer = child.stdin.take().map(|mut stdin| {
+        let prompt = prompt.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&prompt);
+        })
+    });
 
     let output = child
         .wait_with_output()
         .map_err(|e| format!("failed waiting for local LLM command: {e}"))?;
+
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

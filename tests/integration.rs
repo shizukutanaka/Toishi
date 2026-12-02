@@ -701,6 +701,17 @@ fn local_llm_refinement_labels_output_and_enforces_security_gate() {
     fs::remove_dir_all(&base).ok();
 }
 
+#[test]
+fn local_llm_refinement_succeeds_when_command_never_reads_stdin() {
+    let prompt = "x".repeat(2 * 1024 * 1024);
+    let refined = toishi::llm::run_local_llm(
+        "printf 'Uses local wording without consuming stdin.\n'",
+        &prompt,
+    )
+    .expect("refinement should use stdout even when stdin is never read");
+    assert_eq!(refined, "Uses local wording without consuming stdin.");
+}
+
 #[cfg(unix)]
 #[test]
 fn claude_code_plugin_hook_mines_on_commit_and_skips_unchanged_head() {
