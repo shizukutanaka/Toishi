@@ -759,9 +759,23 @@ fn extract_string(line: &str, key: &str) -> Option<String> {
         match chars.next()? {
             '"' => break,
             '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 'r' => out.push('\r'),
+                'u' => {
+                    let mut hex = String::new();
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let cp = u32::from_str_radix(&hex, 16).ok()?;
+                    let decoded = char::from_u32(cp)?;
+                    out.push(decoded);
+                }
                 other => out.push(other),
             },
             c => out.push(c),
@@ -1108,6 +1122,65 @@ mod tests {
         assert_eq!(
             entries[0].stale_reason.as_deref(),
             Some("dependency major bump: serde 1.0 -> 2.0 (2026-02-01)")
+        );
+    }
+
+    #[test]
+    fn registry_round_trip_control_character_escapes() {
+        // json_escape writes control characters outside \n \r \t as \u00XX;
+        // the registry reader must decode them back to the original string.
+        let original = "before\u{b}after\u{1}end".to_string();
+        let skill = SkillFile {
+            stale: true,
+            stale_reason: Some(original.clone()),
+            ..test_skill("ctrl-skill", "x\n")
+        };
+        let line = registry_line(&skill);
+        assert!(line.contains("\\u000b"));
+        assert!(line.contains("\\u0001"));
+        let entries = parse_registry(&line);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].stale_reason.as_deref(), Some(original.as_str()));
+    }
+
+    #[test]
+    fn extract_string_decodes_non_ascii_unicode_escapes() {
+        // Standard JSON writers (e.g. python json.dumps with ensure_ascii)
+        // escape non-ASCII characters as \uXXXX.
+        let line = r#"{"skill":"a","stale_reason":"\u30c6\u30b9\u30c8"}"#;
+        assert_eq!(
+            extract_string(line, "stale_reason").as_deref(),
+            Some("テスト")
+        );
+    }
+
+    #[test]
+    fn extract_string_decodes_backspace_and_formfeed() {
+        let line = r#"{"skill":"a","stale_reason":"x\by\fz"}"#;
+        assert_eq!(
+            extract_string(line, "stale_reason").as_deref(),
+            Some("x\u{8}y\u{c}z")
+        );
+    }
+
+    #[test]
+    fn extract_string_rejects_invalid_unicode_escapes() {
+        // Surrogate values (paired or lone), non-hex digits, and truncated
+        // escapes are not decodable without surrogate-pair handling; the
+        // whole field is treated as missing rather than silently corrupted.
+        let lone_surrogate = r#"{"skill":"a","stale_reason":"x\ud800y"}"#;
+        assert_eq!(extract_string(lone_surrogate, "stale_reason"), None);
+        let surrogate_pair = r#"{"skill":"a","stale_reason":"x\ud83d\ude00y"}"#;
+        assert_eq!(extract_string(surrogate_pair, "stale_reason"), None);
+        let bad_hex = r#"{"skill":"a","stale_reason":"x\u00zgy"}"#;
+        assert_eq!(extract_string(bad_hex, "stale_reason"), None);
+        let truncated = r#"{"skill":"a","stale_reason":"x\u01"}"#;
+        assert_eq!(extract_string(truncated, "stale_reason"), None);
+        // Boundary values of the BMP still decode.
+        let boundary = r#"{"skill":"a","stale_reason":"\u0000\ud7ff\ue000\uffff"}"#;
+        assert_eq!(
+            extract_string(boundary, "stale_reason").as_deref(),
+            Some("\u{0}\u{d7ff}\u{e000}\u{ffff}")
         );
     }
 }
