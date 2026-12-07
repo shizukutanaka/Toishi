@@ -750,9 +750,13 @@ pub struct RegistryEntry {
 
 /// Extract a `"key":"value"` string field from a JSON object line.
 fn extract_string(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
+    let needle = format!("\"{key}\":");
     let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
+    let rest = line[start..].trim_start_matches(|c| c == ' ' || c == '\t');
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let rest = &rest[1..];
     let mut out = String::new();
     let mut chars = rest.chars();
     loop {
@@ -1182,5 +1186,40 @@ mod tests {
             extract_string(boundary, "stale_reason").as_deref(),
             Some("\u{0}\u{d7ff}\u{e000}\u{ffff}")
         );
+    }
+
+    #[test]
+    fn parse_registry_spaced_json_matches_compact_form() {
+        let compact = "{\"skill\":\"alpha\",\"confidence\":0.600,\"last_verified\":\"2026-01-01\",\"stability\":0.500,\"usage_count\":3,\"success_rate\":0.750,\"stale\":true,\"stale_reason\":\"dependency bump\",\"description_source\":\"local-llm\"}";
+        let spaced = "{\"skill\": \t\"alpha\", \"confidence\": 0.600, \"last_verified\": \"2026-01-01\", \"stability\": 0.500, \"usage_count\": 3, \"success_rate\": 0.750, \"stale\": true, \"stale_reason\":\t\"dependency bump\", \"description_source\": \"local-llm\"}";
+
+        let compact_entries = parse_registry(compact);
+        let spaced_entries = parse_registry(spaced);
+
+        assert_eq!(compact_entries.len(), 1);
+        assert_eq!(spaced_entries, compact_entries);
+        let entry = &spaced_entries[0];
+        assert_eq!(entry.skill, "alpha");
+        assert_eq!(entry.confidence, "0.600");
+        assert_eq!(entry.last_verified, "2026-01-01");
+        assert_eq!(entry.stability, "0.500");
+        assert_eq!(entry.usage_count, "3");
+        assert_eq!(entry.success_rate, "0.750");
+        assert!(entry.stale);
+        assert_eq!(entry.stale_reason.as_deref(), Some("dependency bump"));
+        assert_eq!(entry.description_source.as_deref(), Some("local-llm"));
+    }
+
+    #[test]
+    fn extract_string_requires_quote_after_colon_whitespace() {
+        let compact_unquoted = "{\"skill\":alpha}";
+        let spaced_unquoted = "{\"skill\": alpha}";
+        let tabbed_unquoted = "{\"skill\":\talpha}";
+
+        assert_eq!(extract_string(compact_unquoted, "skill"), None);
+        assert_eq!(extract_string(spaced_unquoted, "skill"), None);
+        assert_eq!(extract_string(tabbed_unquoted, "skill"), None);
+        assert!(parse_registry(spaced_unquoted).is_empty());
+        assert!(parse_registry(tabbed_unquoted).is_empty());
     }
 }
