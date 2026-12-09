@@ -797,18 +797,28 @@ fn extract_number(line: &str, key: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
-/// Extract a `"key":bool` field from a JSON object line.
+/// Extract a `"key":bool` field from a JSON object line. The token must
+/// be exactly `true` or `false`, terminated by a delimiter (`,`, `}`,
+/// whitespace, or end of line): a longer token that merely starts with
+/// one of them (`truex`) is not a value of the field and is treated as
+/// absent, the same rule the numeric validators apply.
 fn extract_bool(line: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{key}\":");
     let start = line.find(&needle)? + needle.len();
     let rest = line[start..].trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
+    let terminated =
+        |tail: &str| tail.is_empty() || tail.starts_with([',', '}', ' ', '\t', '\r', '\n']);
+    if let Some(tail) = rest.strip_prefix("true") {
+        if terminated(tail) {
+            return Some(true);
+        }
     }
+    if let Some(tail) = rest.strip_prefix("false") {
+        if terminated(tail) {
+            return Some(false);
+        }
+    }
+    None
 }
 
 /// A ratio field (confidence / stability / success_rate) holds a value
@@ -1379,6 +1389,68 @@ mod tests {
         assert_eq!(
             display_safe(&entries[0]).stale_reason.as_deref(),
             Some("依存が更新されたため")
+        );
+    }
+
+    #[test]
+    fn parse_registry_duplicate_keys_first_wins_and_order_free_pinned() {
+        // Pinned by the extract_* cross-check (2026-12-10): within one
+        // line, a duplicated key resolves to its first occurrence for
+        // string and bool fields too (the numeric case is pinned in
+        // parse_registry_numeric_token_forms_pinned), the same first-wins
+        // convention as duplicate skill rows. Distinct keys are found
+        // wherever they sit in the line, so field order does not matter.
+        let dup =
+            r#"{"skill":"first","skill":"second","stale":true,"stale":false,"confidence":0.5}"#;
+        let entries = parse_registry(dup);
+        assert_eq!(entries[0].skill, "first");
+        assert!(entries[0].stale);
+        let shuffled = r#"{"stale":true,"success_rate":0.25,"usage_count":7,"stability":0.5,"last_verified":"2026-01-01","confidence":0.5,"skill":"a"}"#;
+        let entries = parse_registry(shuffled);
+        assert_eq!(entries[0].skill, "a");
+        assert_eq!(entries[0].confidence, "0.5");
+        assert_eq!(entries[0].last_verified, "2026-01-01");
+        assert_eq!(entries[0].stability, "0.5");
+        assert_eq!(entries[0].usage_count, "7");
+        assert_eq!(entries[0].success_rate, "0.25");
+        assert!(entries[0].stale);
+    }
+
+    #[test]
+    fn parse_registry_bool_token_must_be_exact() {
+        // A token that merely starts with a bool (`truex`, `falsey`) is
+        // not a value of the field: it is treated as absent (stale falls
+        // back to false), the same rule valid_ratio / valid_count apply
+        // to numeric tokens. Exact tokens with any JSON delimiter still
+        // parse.
+        let junk_true = r#"{"skill":"a","stale":truex}"#;
+        assert!(!parse_registry(junk_true)[0].stale);
+        let junk_false = r#"{"skill":"b","stale":falsey}"#;
+        assert!(!parse_registry(junk_false)[0].stale);
+        let exact = r#"{"skill":"c","stale":true}"#;
+        assert!(parse_registry(exact)[0].stale);
+        let spaced = r#"{"skill":"d","stale": true , "confidence":0.5}"#;
+        assert!(parse_registry(spaced)[0].stale);
+        let at_end = r#"{"skill":"e","stale":true"#;
+        assert!(parse_registry(at_end)[0].stale);
+    }
+
+    #[test]
+    fn parse_registry_escaped_value_text_does_not_shadow_keys_pinned() {
+        // Pinned by the extract_* cross-check (2026-12-10): key-shaped
+        // text inside an earlier string value cannot shadow the real
+        // field, because the writer escapes the quotes (`\"key\":`), so
+        // the `"key":` needle never matches inside a stored value.
+        let line = r#"{"skill":"a","last_verified":"\"confidence\": 9","confidence":0.5}"#;
+        let entries = parse_registry(line);
+        assert_eq!(entries[0].confidence, "0.5");
+        assert_eq!(entries[0].last_verified, "\"confidence\": 9");
+        let line = r#"{"description_source":"\"skill\": \"evil\"","skill":"real"}"#;
+        let entries = parse_registry(line);
+        assert_eq!(entries[0].skill, "real");
+        assert_eq!(
+            entries[0].description_source.as_deref(),
+            Some("\"skill\": \"evil\"")
         );
     }
 
