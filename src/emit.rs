@@ -814,6 +814,7 @@ fn extract_bool(line: &str, key: &str) -> Option<bool> {
 /// Parse registry.jsonl content into entries. Malformed lines are skipped.
 pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
     let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -830,7 +831,7 @@ pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
             stale_reason: extract_string(line, "stale_reason"),
             description_source: extract_string(line, "description_source"),
         };
-        if !entry.skill.is_empty() {
+        if !entry.skill.is_empty() && seen.insert(entry.skill.clone()) {
             entries.push(entry);
         }
     }
@@ -1186,6 +1187,55 @@ mod tests {
             extract_string(boundary, "stale_reason").as_deref(),
             Some("\u{0}\u{d7ff}\u{e000}\u{ffff}")
         );
+    }
+
+    #[test]
+    fn parse_registry_duplicate_skill_first_wins() {
+        let alpha_first = r#"{"skill":"alpha","confidence":0.500,"last_verified":"2026-01-01","stability":0.500,"usage_count":1,"success_rate":0.500,"stale":false}"#;
+        let beta = r#"{"skill":"beta","confidence":0.600,"last_verified":"2026-01-02","stability":0.600,"usage_count":2,"success_rate":0.600,"stale":false}"#;
+        let alpha_duplicate = r#"{"skill":"alpha","confidence":0.900,"last_verified":"2026-02-01","stability":0.900,"usage_count":9,"success_rate":0.900,"stale":true,"stale_reason":"stale duplicate"}"#;
+        let content = format!("{alpha_first}\n{beta}\n{alpha_duplicate}\n");
+
+        let entries = parse_registry(&content);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].skill, "alpha");
+        assert_eq!(entries[0].confidence, "0.500");
+        assert_eq!(entries[0].last_verified, "2026-01-01");
+        assert!(!entries[0].stale);
+        assert_eq!(entries[0].stale_reason, None);
+        assert_eq!(entries[1].skill, "beta");
+    }
+
+    #[test]
+    fn parse_registry_without_duplicates_preserves_all_entries_in_order() {
+        let content = concat!(
+            "{\"skill\":\"alpha\",\"confidence\":0.500}\n",
+            "{\"skill\":\"beta\",\"confidence\":0.600}\n",
+            "{\"skill\":\"gamma\",\"confidence\":0.700}\n",
+        );
+
+        let entries = parse_registry(content);
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].skill, "alpha");
+        assert_eq!(entries[1].skill, "beta");
+        assert_eq!(entries[2].skill, "gamma");
+        assert_eq!(entries[0].confidence, "0.500");
+        assert_eq!(entries[1].confidence, "0.600");
+        assert_eq!(entries[2].confidence, "0.700");
+    }
+
+    #[test]
+    fn parse_registry_exact_duplicate_line_returns_one_entry() {
+        let line = r#"{"skill":"alpha","confidence":0.500,"last_verified":"2026-01-01"}"#;
+        let content = format!("{line}\n{line}\n");
+
+        let entries = parse_registry(&content);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].skill, "alpha");
+        assert_eq!(entries[0].confidence, "0.500");
     }
 
     #[test]
