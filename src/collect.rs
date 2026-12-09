@@ -375,6 +375,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_metadata_timestamp_fallback_pinned() {
+        // Pinned by the numeric-field probe (2026-12-10): %ct is emitted
+        // by git itself, so an unparseable token is unreachable in
+        // practice; the fallback is the epoch (0), and a negative
+        // (pre-1970) timestamp is preserved as-is.
+        let out = "\u{1e}abc123\u{1f}notanumber\u{1f}subject\n\u{1e}def456\u{1f}-100\u{1f}old\n";
+        let metas = parse_metadata(out);
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].timestamp, 0);
+        assert_eq!(metas[1].timestamp, -100);
+    }
+
+    #[test]
     fn parse_simple_diff() {
         let diff = "\
 diff --git a/src/main.rs b/src/main.rs
