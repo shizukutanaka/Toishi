@@ -509,4 +509,137 @@ diff --git a/b b/b
         assert_eq!(lines[0].text, "new");
         assert_eq!(lines[0].path, "b");
     }
+
+    // The hunk-order probe (2026-12-10) pinned the assumptions below.
+    // parse_diff is fed only git output (`git show` / `git log -p`, both
+    // -U0 with --no-ext-diff/--no-textconv) at its two call sites, and git
+    // always emits hunks in ascending order with counts that exactly match
+    // the hunk body. The parser therefore never has to defend against
+    // reordered or inconsistent hunks; these tests pin what it actually
+    // relies on so a future change to the parser (or a new call site
+    // feeding it non-git text) notices the shift.
+
+    #[test]
+    fn parse_diff_hunk_order_follows_input_pinned() {
+        // Swapping two hunks of one file changes only the emission order
+        // (which follows the input); the collected set of lines is the
+        // same. Downstream pairing in staleness pairs removed/added lines
+        // in diff order, so this order guarantee is git's, not the
+        // parser's.
+        let normal = "\
+diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -1,1 +1,1 @@
+-old1
++new1
+@@ -10,1 +10,1 @@
+-old2
++new2
+";
+        let swapped = "\
+diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -10,1 +10,1 @@
+-old2
++new2
+@@ -1,1 +1,1 @@
+-old1
++new1
+";
+        let key = |l: &DiffLine| (l.sign, l.path.clone(), l.text.clone());
+        let a: Vec<_> = parse_diff(normal).iter().map(key).collect();
+        let b: Vec<_> = parse_diff(swapped).iter().map(key).collect();
+        assert_eq!(a[0].2, "old1");
+        assert_eq!(b[0].2, "old2");
+        let mut a_sorted = a.clone();
+        let mut b_sorted = b.clone();
+        a_sorted.sort();
+        b_sorted.sort();
+        assert_eq!(a_sorted, b_sorted);
+    }
+
+    #[test]
+    fn parse_diff_hunk_start_numbers_ignored_pinned() {
+        // Only the hunk counts drive the state machine; the start line
+        // numbers are parsed (and must be numeric) but discarded, so
+        // decreasing or absurd starts produce identical output.
+        let normal = "\
+diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -1,1 +1,1 @@
+-old1
++new1
+@@ -5,1 +5,1 @@
+-old2
++new2
+";
+        let weird = "\
+diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -99,1 +3,1 @@
+-old1
++new1
+@@ -2,1 +500,1 @@
+-old2
++new2
+";
+        let key = |l: &DiffLine| (l.sign, l.path.clone(), l.text.clone());
+        let a: Vec<_> = parse_diff(normal).iter().map(key).collect();
+        let b: Vec<_> = parse_diff(weird).iter().map(key).collect();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 4);
+    }
+
+    #[test]
+    fn parse_diff_overlapping_hunk_ranges_pinned() {
+        // Overlapping ranges are not special: each hunk is consumed by
+        // its declared counts alone.
+        let diff = "\
+diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -1,2 +1,2 @@
+-old1
++new1
+@@ -1,2 +1,2 @@
+-old2
++new2
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|l| l.path == "f.rs"));
+    }
+
+    #[test]
+    fn parse_diff_count_overrun_stops_at_file_boundary_pinned() {
+        // A hunk header that over-declares its counts cannot bleed into
+        // the next file: the `diff --git` line matches no hunk-content
+        // arm, so it ends the hunk and the next file parses normally.
+        // (Git never over-declares; this pins why trusting the counts is
+        // safe for git-shaped input.)
+        let diff = "\
+diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -1,1 +1,2 @@
+-old1
++new1
+diff --git a/g.rs b/g.rs
+--- a/g.rs
++++ b/g.rs
+@@ -1,1 +1,1 @@
+-oldg
++newg
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[2].path, "g.rs");
+        assert_eq!(lines[2].text, "oldg");
+        assert_eq!(lines[3].path, "g.rs");
+        assert_eq!(lines[3].text, "newg");
+    }
 }
