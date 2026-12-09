@@ -383,6 +383,9 @@ fn cmd_list(args: &[String]) -> u8 {
         "SKILL", "CONFIDENCE", "LAST VERIFIED", "STABILITY", "USED", "SUCCESS", "STATUS"
     );
     for entry in &entries {
+        // Stored strings are untrusted at the terminal: print a
+        // control-stripped copy (see emit::display_safe).
+        let entry = emit::display_safe(entry);
         let status = if entry.stale { "stale" } else { "fresh" };
         println!(
             "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",

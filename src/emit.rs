@@ -834,7 +834,10 @@ fn valid_count(raw: String) -> String {
 
 /// Parse registry.jsonl content into entries. Malformed lines are skipped,
 /// and numeric fields that cannot be values of the field are dropped to
-/// the missing-field default (see valid_ratio / valid_count).
+/// the missing-field default (see valid_ratio / valid_count). String
+/// fields are decoded faithfully (a value the writer escaped round-trips
+/// verbatim); terminal safety is applied at the display boundary instead
+/// — see display_safe.
 pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
@@ -859,6 +862,36 @@ pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
         }
     }
     entries
+}
+
+/// A copy of an entry with control characters stripped from its string
+/// fields, for terminal display. Parsing stays faithful (values the
+/// writer escaped round-trip verbatim), but a stored string can still
+/// carry controls the write-side gate would never have produced —
+/// hand-edited, corrupted, or foreign data — and printed verbatim an
+/// ESC starts a terminal control sequence, CR overwrites the current
+/// line, LF splits the table and lets stored text pose as another row,
+/// and a bidi override spoofs the displayed name. Stripping at the
+/// display boundary (see sanitize::strip_controls) removes exactly
+/// those characters and keeps the rest of every value readable.
+pub fn display_safe(entry: &RegistryEntry) -> RegistryEntry {
+    RegistryEntry {
+        skill: crate::sanitize::strip_controls(&entry.skill),
+        confidence: entry.confidence.clone(),
+        last_verified: crate::sanitize::strip_controls(&entry.last_verified),
+        stability: entry.stability.clone(),
+        usage_count: entry.usage_count.clone(),
+        success_rate: entry.success_rate.clone(),
+        stale: entry.stale,
+        stale_reason: entry
+            .stale_reason
+            .as_ref()
+            .map(|s| crate::sanitize::strip_controls(s)),
+        description_source: entry
+            .description_source
+            .as_ref()
+            .map(|s| crate::sanitize::strip_controls(s)),
+    }
 }
 
 #[cfg(test)]
@@ -1275,6 +1308,55 @@ mod tests {
         let overflow = r#"{"skill":"b","usage_count":18446744073709551616}"#;
         let entries = parse_registry(overflow);
         assert_eq!(entries[0].usage_count, "");
+    }
+
+    #[test]
+    fn display_safe_strips_terminal_controls_from_string_fields() {
+        // parse_registry stays faithful (the round-trip tests above pin
+        // that), but the display copy must not carry controls to the
+        // terminal: ESC starts a control sequence, CR overwrites the
+        // line, BEL rings / garbles, and a raw control byte stored in
+        // the file decodes to the same characters.
+        let line = r#"{"skill":"al\u0007pha","confidence":0.5,"last_verified":"2026-01-0\u0007","stale":true,"stale_reason":"dep \u001b[31mred\u001b[0m\rOVER","description_source":"do\u0001c"}"#;
+        let entries = parse_registry(line);
+        assert_eq!(entries.len(), 1);
+        // Faithful at parse: the ESC is still in the parsed value.
+        assert_eq!(
+            entries[0].stale_reason.as_deref(),
+            Some("dep \u{1b}[31mred\u{1b}[0m\rOVER")
+        );
+        let shown = display_safe(&entries[0]);
+        assert_eq!(shown.skill, "alpha");
+        assert_eq!(shown.last_verified, "2026-01-0");
+        assert_eq!(shown.stale_reason.as_deref(), Some("dep [31mred[0mOVER"));
+        assert_eq!(shown.description_source.as_deref(), Some("doc"));
+        // Numeric fields and the stale flag are not display-sanitized.
+        assert_eq!(shown.confidence, "0.5");
+        assert!(shown.stale);
+    }
+
+    #[test]
+    fn display_safe_strips_newline_and_bidi_keeps_tab_and_text() {
+        // A decoded \n inside stale_reason used to split the list row
+        // and let stored text pose as another skill's row; a bidi
+        // override in a skill name spoofs the displayed name. Both are
+        // stripped for display. Tab is kept (the write-side gate keeps
+        // it), and ordinary non-ASCII text is untouched.
+        let line =
+            r#"{"skill":"ga\tma","confidence":0.5,"stale":true,"stale_reason":"old\nFAKE-ROW"}"#;
+        let entries = parse_registry(line);
+        let shown = display_safe(&entries[0]);
+        assert_eq!(shown.skill, "ga\tma");
+        assert_eq!(shown.stale_reason.as_deref(), Some("oldFAKE-ROW"));
+        let bidi = "{\"skill\":\"de\u{202e}l\",\"confidence\":0.5}";
+        let entries = parse_registry(bidi);
+        assert_eq!(display_safe(&entries[0]).skill, "del");
+        let jp = r#"{"skill":"alpha","confidence":0.5,"stale":true,"stale_reason":"依存が更新されたため"}"#;
+        let entries = parse_registry(jp);
+        assert_eq!(
+            display_safe(&entries[0]).stale_reason.as_deref(),
+            Some("依存が更新されたため")
+        );
     }
 
     #[test]
