@@ -225,8 +225,15 @@ pub fn detect_dep_bumps(commits: &[ManifestCommit]) -> Vec<DepBump> {
     let mut bumps = Vec::new();
     for commit in commits {
         // Group removed and added versions by (manifest_path, dependency).
-        let mut removed: BTreeMap<(&str, String), ParsedVersion> = BTreeMap::new();
-        let mut added: BTreeMap<(&str, String), ParsedVersion> = BTreeMap::new();
+        // A manifest can declare the same dependency in several tables
+        // ([dependencies], [dev-dependencies], target tables, ...), so one
+        // commit can carry several -/+ lines for the same key. Keep every
+        // version in diff order and pair the i-th removed line with the
+        // i-th added line: collapsing to a single version would silently
+        // drop the other tables' bumps, and which one survived would
+        // depend on the tables' order in the file.
+        let mut removed: BTreeMap<(&str, String), Vec<ParsedVersion>> = BTreeMap::new();
+        let mut added: BTreeMap<(&str, String), Vec<ParsedVersion>> = BTreeMap::new();
 
         for dl in &commit.lines {
             let Some(kind) = manifest_kind(&dl.path) else {
@@ -237,27 +244,32 @@ pub fn detect_dep_bumps(commits: &[ManifestCommit]) -> Vec<DepBump> {
             };
             match dl.sign {
                 '-' => {
-                    removed.insert((dl.path.as_str(), dep), ver);
+                    removed
+                        .entry((dl.path.as_str(), dep))
+                        .or_default()
+                        .push(ver);
                 }
                 '+' => {
-                    added.insert((dl.path.as_str(), dep), ver);
+                    added.entry((dl.path.as_str(), dep)).or_default().push(ver);
                 }
                 _ => {}
             }
         }
 
-        for ((path, dep), old_ver) in removed {
-            if let Some(new_ver) = added.get(&(path, dep.clone())) {
-                if is_breaking_bump(&old_ver, new_ver) {
-                    bumps.push(DepBump {
-                        commit_hash: commit.hash.clone(),
-                        timestamp: commit.timestamp,
-                        date: date_from_unix(commit.timestamp),
-                        manifest_path: path.to_string(),
-                        dependency: dep,
-                        from_version: old_ver.raw,
-                        to_version: new_ver.raw.clone(),
-                    });
+        for ((path, dep), old_vers) in removed {
+            if let Some(new_vers) = added.get(&(path, dep.clone())) {
+                for (old_ver, new_ver) in old_vers.iter().zip(new_vers.iter()) {
+                    if is_breaking_bump(old_ver, new_ver) {
+                        bumps.push(DepBump {
+                            commit_hash: commit.hash.clone(),
+                            timestamp: commit.timestamp,
+                            date: date_from_unix(commit.timestamp),
+                            manifest_path: path.to_string(),
+                            dependency: dep.clone(),
+                            from_version: old_ver.raw.clone(),
+                            to_version: new_ver.raw.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -420,6 +432,68 @@ mod tests {
         assert_eq!(bumps[1].dependency, "serde");
         assert_eq!(bumps[2].dependency, "react");
         assert_eq!(bumps[2].manifest_path, "web/package.json");
+    }
+
+    #[test]
+    fn detect_dep_bumps_pairs_duplicate_dep_lines_in_diff_order() {
+        // The same dependency can be declared in several tables of one
+        // manifest ([dependencies] and [dev-dependencies], say) and a
+        // single commit can bump both. The -/+ lines pair in diff order,
+        // so each table's bump is judged on its own versions: collapsing
+        // to the last line seen used to drop the [dependencies] breaking
+        // bump whenever the dev table's lines came later in the file.
+        let mk = |lines: Vec<DiffLine>| {
+            vec![ManifestCommit {
+                hash: "99999999".to_string(),
+                timestamp: 1_770_300_000,
+                lines,
+            }]
+        };
+        // [dependencies] 1.0 -> 2.0 (breaking), [dev-dependencies]
+        // 1.0 -> 1.5 (not breaking), dependencies first in the file.
+        let deps_first = mk(vec![
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "2.0""#),
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "1.5""#),
+        ]);
+        let bumps = detect_dep_bumps(&deps_first);
+        assert_eq!(bumps.len(), 1);
+        assert_eq!(bumps[0].from_version, "1.0");
+        assert_eq!(bumps[0].to_version, "2.0");
+        // Same bumps with the dev table first in the file.
+        let dev_first = mk(vec![
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "1.5""#),
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "2.0""#),
+        ]);
+        let bumps = detect_dep_bumps(&dev_first);
+        assert_eq!(bumps.len(), 1);
+        assert_eq!(bumps[0].from_version, "1.0");
+        assert_eq!(bumps[0].to_version, "2.0");
+        // Distinct versions per table: both breaking bumps are reported,
+        // each with its own from/to pair.
+        let distinct = mk(vec![
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "2.0""#),
+            diff_line('-', "Cargo.toml", r#"serde = "0.9""#),
+            diff_line('+', "Cargo.toml", r#"serde = "1.5""#),
+        ]);
+        let bumps = detect_dep_bumps(&distinct);
+        assert_eq!(bumps.len(), 2);
+        assert_eq!(bumps[0].from_version, "1.0");
+        assert_eq!(bumps[0].to_version, "2.0");
+        assert_eq!(bumps[1].from_version, "0.9");
+        assert_eq!(bumps[1].to_version, "1.5");
+        // Two non-breaking bumps of the same dep stay unreported.
+        let calm = mk(vec![
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "1.5""#),
+            diff_line('-', "Cargo.toml", r#"serde = "1.0""#),
+            diff_line('+', "Cargo.toml", r#"serde = "1.6""#),
+        ]);
+        assert!(detect_dep_bumps(&calm).is_empty());
     }
 
     #[test]
