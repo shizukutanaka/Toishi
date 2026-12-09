@@ -28,26 +28,46 @@ pub const SECRET_ENTROPY_THRESHOLD: f64 = 3.5;
 /// Minimum token length considered for secret detection.
 pub const SECRET_MIN_LEN: usize = 12;
 
+/// True for characters that must never reach a terminal or an agent's
+/// instruction surface: zero-width and bidirectional controls, plus
+/// C0/C1 control characters other than tab.
+fn is_dropped_control(c: char) -> bool {
+    match c {
+        // Zero-width space / non-joiner / joiner, word joiner, BOM.
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' => true,
+        // Bidirectional embedding/override/isolate controls.
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => true,
+        // Other control characters (except tab) are dropped.
+        _ => c.is_control() && c != '\t',
+    }
+}
+
+/// Drop control characters (see `is_dropped_control`) and nothing else.
+///
+/// Saved registry data is display-bound (`toishi list`): values written
+/// by this tool never contain controls because `preprocess` already
+/// removed them before anything was stored, so a control in a stored
+/// string means the file was hand-edited, corrupted, or written by
+/// another version. Stripping — rather than dropping the whole field —
+/// keeps the rest of the value readable, matching the write-side gate.
+pub fn strip_controls(input: &str) -> String {
+    input.chars().filter(|&c| !is_dropped_control(c)).collect()
+}
+
 /// Fold full-width ASCII to half-width, map the ideographic space to a
 /// plain space, and drop zero-width and bidirectional control characters
 /// plus other C0/C1 controls (tab is kept).
 pub fn preprocess(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
-        match c {
+        let c = match c {
             // Full-width ASCII variants U+FF01..=U+FF5E -> ASCII 0x21..=0x7E.
-            '\u{FF01}'..='\u{FF5E}' => {
-                let folded = char::from_u32(c as u32 - 0xFEE0).unwrap_or(c);
-                out.push(folded);
-            }
-            '\u{3000}' => out.push(' '),
-            // Zero-width space / non-joiner / joiner, word joiner, BOM.
-            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' => {}
-            // Bidirectional embedding/override/isolate controls.
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {}
-            // Other control characters (except tab) are dropped.
-            c if c.is_control() && c != '\t' => {}
-            c => out.push(c),
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            c => c,
+        };
+        if !is_dropped_control(c) {
+            out.push(c);
         }
     }
     out
@@ -228,6 +248,22 @@ mod tests {
         assert_eq!(preprocess("ig\u{200B}nore"), "ignore");
         assert_eq!(preprocess("a\u{202E}b"), "ab");
         assert_eq!(preprocess("\u{FEFF}x"), "x");
+    }
+
+    #[test]
+    fn strip_controls_drops_terminal_controls_only() {
+        // Same drop set as preprocess, but no folding or other rewriting:
+        // full-width text and ordinary content pass through untouched,
+        // tab is kept, ESC / CR / LF / BEL / bidi controls are dropped.
+        assert_eq!(strip_controls("a\u{1b}[31mb"), "a[31mb");
+        assert_eq!(strip_controls("x\ry\nz\u{7}"), "xyz");
+        assert_eq!(strip_controls("a\u{202E}b"), "ab");
+        assert_eq!(strip_controls("keep\tthis"), "keep\tthis");
+        assert_eq!(strip_controls("ｆｉｘ： ｔｅｓｔ"), "ｆｉｘ： ｔｅｓｔ");
+        assert_eq!(
+            strip_controls("依存が更新されたため"),
+            "依存が更新されたため"
+        );
     }
 
     #[test]
