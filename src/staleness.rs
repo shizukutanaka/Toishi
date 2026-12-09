@@ -357,6 +357,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_version_minor_defaults_and_overflow_pinned() {
+        // Pinned by the numeric-field probe (2026-12-10): the minor
+        // component defaults to 0 when absent ("1", "1.", "v2") and also
+        // when its digits overflow u64 — an unreadable minor is treated
+        // the same as a missing one. An overflowing major makes the
+        // whole version unparseable, so the line is not a version line.
+        assert_eq!(parse_version("1").map(|v| (v.major, v.minor)), Some((1, 0)));
+        assert_eq!(
+            parse_version("1.").map(|v| (v.major, v.minor)),
+            Some((1, 0))
+        );
+        assert_eq!(
+            parse_version("v2").map(|v| (v.major, v.minor)),
+            Some((2, 0))
+        );
+        assert_eq!(
+            parse_version("1.99999999999999999999999999").map(|v| (v.major, v.minor)),
+            Some((1, 0))
+        );
+        assert_eq!(parse_version("99999999999999999999999999.1"), None);
+    }
+
+    #[test]
     fn detects_cargo_and_npm_major_bumps() {
         let commits = vec![
             ManifestCommit {

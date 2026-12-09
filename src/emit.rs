@@ -1311,6 +1311,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_registry_numeric_token_forms_pinned() {
+        // Pinned by the numeric-field probe (2026-12-10): the validators
+        // judge the token by what it parses to, and valid forms stay
+        // verbatim. A float token is not a count and drops to absent;
+        // a leading '+' parses as a u64 and stays verbatim; ratio forms
+        // `.5` and `5e-1` are the value 0.5 and stay verbatim.
+        let line = r#"{"skill":"a","confidence":.5,"stability":5e-1,"usage_count":+3,"success_rate":0.25}"#;
+        let entries = parse_registry(line);
+        assert_eq!(entries[0].confidence, ".5");
+        assert_eq!(entries[0].stability, "5e-1");
+        assert_eq!(entries[0].usage_count, "+3");
+        assert_eq!(entries[0].success_rate, "0.25");
+        let float_count = r#"{"skill":"b","usage_count":3.0}"#;
+        let entries = parse_registry(float_count);
+        assert_eq!(entries[0].usage_count, "");
+        // A duplicated key resolves to its first occurrence, the same
+        // first-wins convention as duplicate skill rows.
+        let dup = r#"{"skill":"c","confidence":0.9,"confidence":0.1}"#;
+        let entries = parse_registry(dup);
+        assert_eq!(entries[0].confidence, "0.9");
+    }
+
+    #[test]
     fn display_safe_strips_terminal_controls_from_string_fields() {
         // parse_registry stays faithful (the round-trip tests above pin
         // that), but the display copy must not carry controls to the
