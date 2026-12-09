@@ -811,7 +811,30 @@ fn extract_bool(line: &str, key: &str) -> Option<bool> {
     }
 }
 
-/// Parse registry.jsonl content into entries. Malformed lines are skipped.
+/// A ratio field (confidence / stability / success_rate) holds a value
+/// only when the saved token is a finite number in [0, 1]. Anything else
+/// (negative, above 1, NaN/inf, non-numeric junk, a quoted string) cannot
+/// be a value of the field, so it is treated as absent — the same default
+/// as a missing field — instead of being displayed as if it were data.
+fn valid_ratio(raw: String) -> String {
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => raw,
+        _ => String::new(),
+    }
+}
+
+/// A count field (usage_count) holds a value only when the saved token is
+/// a non-negative integer. Anything else is treated as absent, as above.
+fn valid_count(raw: String) -> String {
+    match raw.parse::<u64>() {
+        Ok(_) => raw,
+        _ => String::new(),
+    }
+}
+
+/// Parse registry.jsonl content into entries. Malformed lines are skipped,
+/// and numeric fields that cannot be values of the field are dropped to
+/// the missing-field default (see valid_ratio / valid_count).
 pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
@@ -822,11 +845,11 @@ pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
         }
         let entry = RegistryEntry {
             skill: extract_string(line, "skill").unwrap_or_default(),
-            confidence: extract_number(line, "confidence").unwrap_or_default(),
+            confidence: valid_ratio(extract_number(line, "confidence").unwrap_or_default()),
             last_verified: extract_string(line, "last_verified").unwrap_or_default(),
-            stability: extract_number(line, "stability").unwrap_or_default(),
-            usage_count: extract_number(line, "usage_count").unwrap_or_default(),
-            success_rate: extract_number(line, "success_rate").unwrap_or_default(),
+            stability: valid_ratio(extract_number(line, "stability").unwrap_or_default()),
+            usage_count: valid_count(extract_number(line, "usage_count").unwrap_or_default()),
+            success_rate: valid_ratio(extract_number(line, "success_rate").unwrap_or_default()),
             stale: extract_bool(line, "stale").unwrap_or(false),
             stale_reason: extract_string(line, "stale_reason"),
             description_source: extract_string(line, "description_source"),
@@ -1205,6 +1228,53 @@ mod tests {
         assert!(!entries[0].stale);
         assert_eq!(entries[0].stale_reason, None);
         assert_eq!(entries[1].skill, "beta");
+    }
+
+    #[test]
+    fn parse_registry_drops_numeric_fields_that_cannot_be_values() {
+        // Out-of-range ratios, a negative count, and non-numeric junk are
+        // not values of these fields: they fall back to the missing-field
+        // default instead of being displayed as data. The entry itself is
+        // kept, and its valid fields stay verbatim.
+        let line = r#"{"skill":"alpha","confidence":-5,"last_verified":"2026-01-01","stability":abc,"usage_count":-1,"success_rate":2.5,"stale":false}"#;
+        let entries = parse_registry(line);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].confidence, "");
+        assert_eq!(entries[0].stability, "");
+        assert_eq!(entries[0].usage_count, "");
+        assert_eq!(entries[0].success_rate, "");
+        assert_eq!(entries[0].last_verified, "2026-01-01");
+    }
+
+    #[test]
+    fn parse_registry_drops_non_finite_and_quoted_numbers() {
+        let nan = r#"{"skill":"a","confidence":NaN,"stability":inf,"usage_count":3,"success_rate":1e999}"#;
+        let entries = parse_registry(nan);
+        assert_eq!(entries[0].confidence, "");
+        assert_eq!(entries[0].stability, "");
+        assert_eq!(entries[0].success_rate, "");
+        assert_eq!(entries[0].usage_count, "3");
+        // A quoted string is not a number token, even when it looks numeric.
+        let quoted = r#"{"skill":"b","confidence":"high","stability":"0.5","usage_count":"3","success_rate":null}"#;
+        let entries = parse_registry(quoted);
+        assert_eq!(entries[0].confidence, "");
+        assert_eq!(entries[0].stability, "");
+        assert_eq!(entries[0].usage_count, "");
+        assert_eq!(entries[0].success_rate, "");
+    }
+
+    #[test]
+    fn parse_registry_keeps_boundary_numeric_values_verbatim() {
+        let line = r#"{"skill":"a","confidence":0,"stability":1,"usage_count":18446744073709551615,"success_rate":0.750}"#;
+        let entries = parse_registry(line);
+        assert_eq!(entries[0].confidence, "0");
+        assert_eq!(entries[0].stability, "1");
+        assert_eq!(entries[0].usage_count, "18446744073709551615");
+        assert_eq!(entries[0].success_rate, "0.750");
+        // One past u64::MAX is not a count value.
+        let overflow = r#"{"skill":"b","usage_count":18446744073709551616}"#;
+        let entries = parse_registry(overflow);
+        assert_eq!(entries[0].usage_count, "");
     }
 
     #[test]
