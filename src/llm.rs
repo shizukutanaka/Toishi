@@ -18,11 +18,19 @@
 
 use crate::emit::{SkillFile, MAX_DESCRIPTION_LEN};
 use crate::sanitize;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 /// Frontmatter marker written when a skill's description was refined by a local LLM.
 pub const LOCAL_LLM_SOURCE: &str = "local-llm";
+
+/// Maximum bytes of stdout/stderr retained from a local LLM command. Output
+/// past this cap is still drained (so the child cannot deadlock on a full
+/// pipe) but is discarded instead of kept in memory.
+const MAX_LLM_OUTPUT_BYTES: usize = 1_048_576;
+
+/// Bytes of stderr excerpt embedded in the error when the command fails.
+const STDERR_EXCERPT_BYTES: usize = 1024;
 
 /// Build the refinement prompt for a single skill.
 pub fn build_prompt(skill: &SkillFile, baseline_description: &str) -> String {
@@ -77,6 +85,22 @@ pub fn clean_llm_description(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Drain a child pipe to EOF, retaining at most `MAX_LLM_OUTPUT_BYTES` and
+/// discarding the rest so a chatty child cannot fill the pipe and deadlock.
+fn read_capped(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let room = MAX_LLM_OUTPUT_BYTES.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..n.min(room)]);
+    }
+    Ok(kept)
+}
+
 /// Invoke the user-supplied local command with `prompt` on stdin and return
 /// the sanitized single-line description.
 pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
@@ -104,24 +128,52 @@ pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
         })
     });
 
-    let output = child
-        .wait_with_output()
+    let mut stdout = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
+    let mut stderr = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
+
+    let status = child
+        .wait()
         .map_err(|e| format!("failed waiting for local LLM command: {e}"))?;
+
+    let stdout = stdout
+        .take()
+        .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
+        .transpose()
+        .map_err(|e| format!("failed reading local LLM stdout: {e}"))?
+        .unwrap_or_default();
+    let stderr = stderr
+        .take()
+        .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
+        .transpose()
+        .map_err(|e| format!("failed reading local LLM stderr: {e}"))?
+        .unwrap_or_default();
 
     if let Some(writer) = writer {
         let _ = writer.join();
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let trimmed = stderr.trim();
+        let excerpt: String = trimmed.chars().take(STDERR_EXCERPT_BYTES).collect();
+        let truncated = trimmed.chars().count() > STDERR_EXCERPT_BYTES;
         return Err(format!(
-            "local LLM command exited with {}: {}",
-            output.status,
-            stderr.trim()
+            "local LLM command exited with {status}: {excerpt}{}",
+            if truncated {
+                "… [stderr truncated]"
+            } else {
+                ""
+            }
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout);
     clean_llm_description(&stdout)
 }
 
@@ -218,6 +270,33 @@ mod tests {
         let out = clean_llm_description("Use token sk9X2vQ8mZ4pL7wR3tY6 for auth").unwrap();
         assert!(!out.contains("sk9X2vQ8mZ4pL7wR3tY6"));
         assert!(out.contains("⟨R⟩"));
+    }
+
+    #[test]
+    fn bounds_stderr_excerpt_on_failure() {
+        // ~2 MiB on stderr, then a non-zero exit. The error must embed only a
+        // bounded excerpt, not the full stream.
+        let err = run_local_llm(
+            "head -c 2000000 /dev/zero | tr '\\0' 'e' >&2; exit 3",
+            "prompt",
+        )
+        .unwrap_err();
+        assert!(err.contains("exited with"));
+        assert!(err.contains("[stderr truncated]"));
+        assert!(
+            err.len() < STDERR_EXCERPT_BYTES + 256,
+            "error message should be bounded, got {} bytes",
+            err.len()
+        );
+    }
+
+    #[test]
+    fn drains_oversized_stdout_without_deadlock() {
+        // ~2 MiB on stdout with a successful exit: kept prefix must still flow
+        // through the gate and yield a description instead of deadlocking.
+        let out = run_local_llm("head -c 2000000 /dev/zero | tr '\\0' 'y'", "prompt").unwrap();
+        assert_eq!(out.chars().count(), MAX_DESCRIPTION_LEN);
+        assert!(out.ends_with('…'));
     }
 
     #[test]
