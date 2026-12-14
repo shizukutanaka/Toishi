@@ -20,6 +20,8 @@ use crate::emit::{SkillFile, MAX_DESCRIPTION_LEN};
 use crate::sanitize;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Frontmatter marker written when a skill's description was refined by a local LLM.
@@ -32,6 +34,14 @@ const MAX_LLM_OUTPUT_BYTES: usize = 1_048_576;
 
 /// Bytes of stderr excerpt embedded in the error when the command fails.
 const STDERR_EXCERPT_BYTES: usize = 1024;
+
+/// Grace period for pipe readers to finish after the direct child exits.
+///
+/// Normally both pipes reach EOF as soon as the child is reaped, so this wait
+/// is only scheduling slack. If a grandchild inherited a pipe and keeps it
+/// open, the partial output already read is used instead of waiting for that
+/// grandchild.
+const PIPE_CLOSE_GRACE_MSECS: u64 = 500;
 
 /// Maximum wall-clock time to wait for one local LLM command.
 ///
@@ -93,20 +103,108 @@ pub fn clean_llm_description(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Drain a child pipe to EOF, retaining at most `MAX_LLM_OUTPUT_BYTES` and
-/// discarding the rest so a chatty child cannot fill the pipe and deadlock.
-fn read_capped(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
-    let mut kept = Vec::new();
+type PipeReader = (Receiver<std::io::Result<()>>, Arc<Mutex<Vec<u8>>>);
+
+/// Drain a child pipe on a detached thread into a bounded shared buffer,
+/// discarding output past the cap so a chatty child cannot deadlock on a full
+/// pipe. The buffer remains visible to the caller even if EOF never arrives
+/// because a grandchild inherited the pipe.
+fn spawn_pipe_reader(mut reader: impl Read + Send + 'static) -> PipeReader {
+    let (sender, finished) = std::sync::mpsc::channel();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let thread_output = Arc::clone(&output);
+    drop(std::thread::spawn(move || {
+        let result = read_capped_into(&mut reader, &thread_output);
+        let _ = sender.send(result);
+    }));
+    (finished, output)
+}
+
+fn read_capped_into(reader: &mut impl Read, output: &Mutex<Vec<u8>>) -> std::io::Result<()> {
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk)?;
         if n == 0 {
+            return Ok(());
+        }
+        let mut output = output.lock().unwrap();
+        let room = MAX_LLM_OUTPUT_BYTES.saturating_sub(output.len());
+        output.extend_from_slice(&chunk[..n.min(room)]);
+    }
+}
+
+fn pipe_finish(
+    finished: &Receiver<std::io::Result<()>>,
+    is_finished: &mut bool,
+) -> Option<std::io::Error> {
+    match finished.try_recv() {
+        Ok(Ok(())) => {
+            *is_finished = true;
+            None
+        }
+        Ok(Err(e)) => {
+            *is_finished = true;
+            Some(e)
+        }
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => {
+            *is_finished = true;
+            None
+        }
+    }
+}
+
+fn captured_output(output: &Mutex<Vec<u8>>) -> Vec<u8> {
+    output.lock().unwrap().clone()
+}
+
+/// Collect both child pipes after the direct child exits, waiting at most
+/// `grace` for EOF. Output already received is retained even when a
+/// grandchild keeps a pipe open past the grace period.
+fn collect_pipe_outputs(
+    stdout_reader: Option<PipeReader>,
+    stderr_reader: Option<PipeReader>,
+    grace: Duration,
+) -> (std::io::Result<Vec<u8>>, std::io::Result<Vec<u8>>) {
+    let mut stdout_finished = stdout_reader.is_none();
+    let mut stderr_finished = stderr_reader.is_none();
+    let mut stdout_error = None;
+    let mut stderr_error = None;
+    let deadline = Instant::now() + grace;
+
+    loop {
+        if let Some((finished, _)) = &stdout_reader {
+            if !stdout_finished {
+                if let Some(e) = pipe_finish(finished, &mut stdout_finished) {
+                    stdout_error = Some(e);
+                }
+            }
+        }
+        if let Some((finished, _)) = &stderr_reader {
+            if !stderr_finished {
+                if let Some(e) = pipe_finish(finished, &mut stderr_finished) {
+                    stderr_error = Some(e);
+                }
+            }
+        }
+
+        if (stdout_finished && stderr_finished) || Instant::now() >= deadline {
             break;
         }
-        let room = MAX_LLM_OUTPUT_BYTES.saturating_sub(kept.len());
-        kept.extend_from_slice(&chunk[..n.min(room)]);
+        std::thread::sleep(Duration::from_millis(1));
     }
-    Ok(kept)
+
+    let stdout = match (stdout_error, &stdout_reader) {
+        (Some(e), _) => Err(e),
+        (None, Some((_, output))) => Ok(captured_output(output)),
+        (None, None) => Ok(Vec::new()),
+    };
+    let stderr = match (stderr_error, &stderr_reader) {
+        (Some(e), _) => Err(e),
+        (None, Some((_, output))) => Ok(captured_output(output)),
+        (None, None) => Ok(Vec::new()),
+    };
+    (stdout, stderr)
 }
 
 /// Invoke the user-supplied local command with `prompt` on stdin and return
@@ -147,14 +245,8 @@ fn run_local_llm_with_timeout(
         })
     });
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
-    let mut stderr = child
-        .stderr
-        .take()
-        .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
+    let stdout_events = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_events = child.stderr.take().map(spawn_pipe_reader);
 
     let started = Instant::now();
     let status = loop {
@@ -181,18 +273,13 @@ fn run_local_llm_with_timeout(
         }
     };
 
-    let stdout = stdout
-        .take()
-        .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
-        .transpose()
-        .map_err(|e| format!("failed reading local LLM stdout: {e}"))?
-        .unwrap_or_default();
-    let stderr = stderr
-        .take()
-        .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
-        .transpose()
-        .map_err(|e| format!("failed reading local LLM stderr: {e}"))?
-        .unwrap_or_default();
+    let (stdout, stderr) = collect_pipe_outputs(
+        stdout_events,
+        stderr_events,
+        Duration::from_millis(PIPE_CLOSE_GRACE_MSECS),
+    );
+    let stdout = stdout.map_err(|e| format!("failed reading local LLM stdout: {e}"))?;
+    let stderr = stderr.map_err(|e| format!("failed reading local LLM stderr: {e}"))?;
 
     if let Some(writer) = writer {
         let _ = writer.join();
@@ -358,6 +445,28 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "timeout path took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn normal_exit_does_not_wait_for_pipe_holding_grandchildren() {
+        // The direct shell exits immediately after printing a valid refinement,
+        // but its background child inherits stdout/stderr and keeps both pipes
+        // open for three seconds. The call must use the already-produced output
+        // and return with the direct child instead of joining readers until EOF.
+        let started = Instant::now();
+        let out = run_local_llm_with_timeout(
+            "sleep 3 & printf 'Uses local wording before grandchildren exit.\\n'",
+            "prompt",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(out, "Uses local wording before grandchildren exit.");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "normal-exit path waited for a pipe-holding grandchild: {elapsed:?}"
         );
     }
 
