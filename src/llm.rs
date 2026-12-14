@@ -20,6 +20,7 @@ use crate::emit::{SkillFile, MAX_DESCRIPTION_LEN};
 use crate::sanitize;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Frontmatter marker written when a skill's description was refined by a local LLM.
 pub const LOCAL_LLM_SOURCE: &str = "local-llm";
@@ -31,6 +32,13 @@ const MAX_LLM_OUTPUT_BYTES: usize = 1_048_576;
 
 /// Bytes of stderr excerpt embedded in the error when the command fails.
 const STDERR_EXCERPT_BYTES: usize = 1024;
+
+/// Maximum wall-clock time to wait for one local LLM command.
+///
+/// Local model startup and inference latency vary, but refinement is an
+/// optional per-skill convenience inside a batch `mine`; one minute is ample
+/// for the small single-description prompt while still bounding a hung child.
+pub const MAX_LLM_WAIT_SECS: u64 = 60;
 
 /// Build the refinement prompt for a single skill.
 pub fn build_prompt(skill: &SkillFile, baseline_description: &str) -> String {
@@ -104,6 +112,17 @@ fn read_capped(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
 /// Invoke the user-supplied local command with `prompt` on stdin and return
 /// the sanitized single-line description.
 pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
+    run_local_llm_with_timeout(cmd, prompt, Duration::from_secs(MAX_LLM_WAIT_SECS))
+}
+
+/// Invoke the local command with an explicit wait limit. On timeout the child
+/// is killed and reaped on a detached thread; pipe reader/writer threads are
+/// deliberately not joined because grandchildren may keep those pipes open.
+fn run_local_llm_with_timeout(
+    cmd: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.args(["/C", cmd]);
@@ -137,9 +156,30 @@ pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
         .take()
         .map(|pipe| std::thread::spawn(move || read_capped(pipe)));
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting for local LLM command: {e}"))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let kill_result = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(match kill_result {
+                    Ok(()) => format!(
+                        "local LLM command timed out after {} seconds; killed child process",
+                        timeout.as_secs_f64()
+                    ),
+                    Err(e) => format!(
+                        "local LLM command timed out after {} seconds, but killing it failed: {e}",
+                        timeout.as_secs_f64()
+                    ),
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("failed waiting for local LLM command: {e}")),
+        }
+    };
 
     let stdout = stdout
         .take()
@@ -297,6 +337,39 @@ mod tests {
         let out = run_local_llm("head -c 2000000 /dev/zero | tr '\\0' 'y'", "prompt").unwrap();
         assert_eq!(out.chars().count(), MAX_DESCRIPTION_LEN);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn times_out_without_waiting_for_pipe_holding_grandchildren() {
+        // The direct shell waits on its background child. Killing the shell
+        // leaves that grandchild holding stdout/stderr open, so joining the
+        // reader threads would block for about five seconds. The timeout path
+        // must detach instead and return promptly.
+        let started = Instant::now();
+        let err =
+            run_local_llm_with_timeout("sleep 5 & wait", "prompt", Duration::from_millis(300))
+                .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("timed out after 0.3 seconds"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout path took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn succeeds_within_generous_timeout() {
+        let out = run_local_llm_with_timeout(
+            "printf 'Uses local wording within the wait limit.\n'",
+            "prompt",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(out, "Uses local wording within the wait limit.");
     }
 
     #[test]
