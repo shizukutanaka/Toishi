@@ -213,6 +213,18 @@ pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
     run_local_llm_with_timeout(cmd, prompt, Duration::from_secs(MAX_LLM_WAIT_SECS))
 }
 
+fn truncate_utf8_at_byte_limit(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
 /// Invoke the local command with an explicit wait limit. On timeout the child
 /// is killed and reaped on a detached thread; pipe reader/writer threads are
 /// deliberately not joined because grandchildren may keep those pipes open.
@@ -288,8 +300,7 @@ fn run_local_llm_with_timeout(
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         let trimmed = stderr.trim();
-        let excerpt: String = trimmed.chars().take(STDERR_EXCERPT_BYTES).collect();
-        let truncated = trimmed.chars().count() > STDERR_EXCERPT_BYTES;
+        let (excerpt, truncated) = truncate_utf8_at_byte_limit(trimmed, STDERR_EXCERPT_BYTES);
         return Err(format!(
             "local LLM command exited with {status}: {excerpt}{}",
             if truncated {
@@ -414,6 +425,41 @@ mod tests {
             err.len() < STDERR_EXCERPT_BYTES + 256,
             "error message should be bounded, got {} bytes",
             err.len()
+        );
+    }
+
+    #[test]
+    fn bounds_multibyte_stderr_excerpt_by_bytes_on_failure() {
+        // One ASCII byte shifts the two-byte characters so the byte cap falls
+        // inside a character; 5,000 copies also make a char-counted excerpt exceed it.
+        let err = run_local_llm(
+            "printf x >&2; i=0; while [ $i -lt 5000 ]; do printf 'é'; i=$((i+1)); done >&2; exit 3",
+            "prompt",
+        )
+        .unwrap_err();
+
+        let marker = "… [stderr truncated]";
+        assert!(err.contains("exited with"));
+        assert!(err.ends_with(marker), "missing truncation marker: {err}");
+        assert!(
+            std::str::from_utf8(err.as_bytes()).is_ok(),
+            "error must remain valid UTF-8"
+        );
+        assert!(
+            err.len() < STDERR_EXCERPT_BYTES + 256,
+            "error message should be bounded in bytes, got {} bytes",
+            err.len()
+        );
+
+        let excerpt = err
+            .strip_prefix("local LLM command exited with exit status: 3: ")
+            .and_then(|rest| rest.strip_suffix(marker))
+            .expect("error should have the expected fixed framing");
+        assert!(
+            excerpt.len() <= STDERR_EXCERPT_BYTES,
+            "stderr excerpt should be at most {} bytes, got {}",
+            STDERR_EXCERPT_BYTES,
+            excerpt.len()
         );
     }
 
