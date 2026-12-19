@@ -213,18 +213,6 @@ pub fn run_local_llm(cmd: &str, prompt: &str) -> Result<String, String> {
     run_local_llm_with_timeout(cmd, prompt, Duration::from_secs(MAX_LLM_WAIT_SECS))
 }
 
-fn truncate_utf8_at_byte_limit(s: &str, max_bytes: usize) -> (&str, bool) {
-    if s.len() <= max_bytes {
-        return (s, false);
-    }
-
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&s[..end], true)
-}
-
 /// Invoke the local command with an explicit wait limit. On timeout the child
 /// is killed and reaped on a detached thread; pipe reader/writer threads are
 /// deliberately not joined because grandchildren may keep those pipes open.
@@ -300,7 +288,8 @@ fn run_local_llm_with_timeout(
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         let trimmed = stderr.trim();
-        let (excerpt, truncated) = truncate_utf8_at_byte_limit(trimmed, STDERR_EXCERPT_BYTES);
+        let (excerpt, truncated) =
+            crate::truncate_utf8_at_byte_limit(trimmed, STDERR_EXCERPT_BYTES);
         return Err(format!(
             "local LLM command exited with {status}: {excerpt}{}",
             if truncated {

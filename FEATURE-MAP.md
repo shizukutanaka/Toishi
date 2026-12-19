@@ -122,6 +122,7 @@ All values measured from the source (file → identifier).
 | Inactivity decay | × 0.75 (`INACTIVITY_DECAY`) after `DEFAULT_STALE_DAYS` = 365 days relative to repo HEAD (0 disables) | `src/staleness.rs` |
 | Confidence floor | 0.100 (`MIN_CONFIDENCE`) for both decays | `src/staleness.rs` |
 | LLM output retention | child stdout capped at 1,048,576 bytes (`MAX_LLM_OUTPUT_BYTES`, 1 MiB); stderr excerpt in errors ≤ 1,024 bytes (`STDERR_EXCERPT_BYTES`) | `src/llm.rs` |
+| git output retention | each child stdout/stderr capped at 1,048,576 bytes (`MAX_GIT_OUTPUT_BYTES`, 1 MiB); oversized output is an explicit error rather than silently truncated; stderr excerpt in errors ≤ 1,024 bytes (`STDERR_EXCERPT_BYTES`) | `src/collect.rs` |
 | Default output dir | `toishi-out` | `DEFAULT_OUT` in `src/main.rs` |
 | Dependencies | none (std only); `Cargo.toml` `[dependencies]` is empty | `Cargo.toml` |
 | Hook timeout | 30 s per hook | `hooks/hooks.json` |
@@ -129,13 +130,13 @@ All values measured from the source (file → identifier).
 ## 4. How to verify this map
 
 - **Test suite**: `cargo test --offline` — current measurement: lib unit
-  tests 88 passed, integration tests 17 passed, bin/doc tests 0
-  (105 total, 0 failed). Includes the determinism check (byte-identical
+  tests 91 passed, integration tests 18 passed, bin/doc tests 0
+  (109 total, 0 failed). Includes the determinism check (byte-identical
   output across two runs on a fixture repo) in `tests/integration.rs`.
 - **CLI surface**: compare §1.1/§1.2 against the `USAGE` const in
   `src/main.rs` and `parse_options()`.
 - **Constants**: re-grep the identifiers in §3, e.g.
-  `grep -rn "JACCARD_THRESHOLD\|DEFAULT_SUPPORT\|MAX_LLM_OUTPUT_BYTES" src/`.
+  `grep -rn "JACCARD_THRESHOLD\|DEFAULT_SUPPORT\|MAX_LLM_OUTPUT_BYTES\|MAX_GIT_OUTPUT_BYTES" src/`.
 - **Core flow**: re-run §2 against any local repo:
   `toishi mine --repo <path> --support 1`, then `toishi list`, then
   `toishi verify <skill> --repo <path>`; all three must exit 0.

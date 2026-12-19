@@ -10,8 +10,10 @@
 //! database.
 
 use crate::{Commit, DiffLine};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 
 /// The `-c` configuration pins applied to every git invocation.
 const CONFIG_PINS: [(&str, &str); 4] = [
@@ -20,6 +22,22 @@ const CONFIG_PINS: [(&str, &str); 4] = [
     ("core.autocrlf", "false"),
     ("i18n.logOutputEncoding", "UTF-8"),
 ];
+
+/// Maximum bytes retained from each git output stream. Output past this cap
+/// is still drained (so git cannot deadlock on a full pipe) but is discarded
+/// instead of kept in memory. The value matches the existing local-LLM output
+/// cap (`MAX_LLM_OUTPUT_BYTES` in `llm.rs`).
+const MAX_GIT_OUTPUT_BYTES: usize = 1_048_576;
+
+/// Bytes of stderr excerpt embedded in the error when git fails.
+const STDERR_EXCERPT_BYTES: usize = 1024;
+
+struct CappedOutput {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+type CappedCapture = std::io::Result<CappedOutput>;
 
 /// Build a `git` command with the pinned environment for `repo`.
 fn git_command(repo: &Path) -> Command {
@@ -38,24 +56,84 @@ fn git_command(repo: &Path) -> Command {
     cmd
 }
 
+/// Drain a child pipe into a bounded buffer. The full stream is still read so
+/// the child cannot block on a full pipe; `CappedOutput.exceeded` reports
+/// whether bytes were discarded.
+fn read_capped(mut reader: impl Read) -> CappedCapture {
+    let mut output = Vec::new();
+    let mut exceeded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(CappedOutput {
+                bytes: output,
+                exceeded,
+            });
+        }
+        let room = MAX_GIT_OUTPUT_BYTES.saturating_sub(output.len());
+        let kept = n.min(room);
+        output.extend_from_slice(&chunk[..kept]);
+        exceeded |= kept < n;
+    }
+}
+
+fn spawn_capped_reader(reader: impl Read + Send + 'static) -> JoinHandle<CappedCapture> {
+    std::thread::spawn(move || read_capped(reader))
+}
+
+fn join_capped_reader(
+    handle: JoinHandle<CappedCapture>,
+    stream: &str,
+) -> Result<CappedOutput, String> {
+    handle
+        .join()
+        .map_err(|_| format!("git {stream} reader thread panicked"))?
+        .map_err(|e| format!("failed reading git {stream}: {e}"))
+}
+
 /// Run git with `args` and return stdout as a String.
 fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = git_command(repo)
+    let mut child = git_command(repo)
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to execute git: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_handle = spawn_capped_reader(child.stdout.take().expect("stdout was piped"));
+    let stderr_handle = spawn_capped_reader(child.stderr.take().expect("stderr was piped"));
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for git: {e}"))?;
+    let stdout = join_capped_reader(stdout_handle, "stdout")?;
+    let stderr = join_capped_reader(stderr_handle, "stderr")?;
+
+    let command = args.first().copied().unwrap_or("");
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr.bytes);
+        let trimmed = stderr_text.trim();
+        let (excerpt, excerpt_truncated) =
+            crate::truncate_utf8_at_byte_limit(trimmed, STDERR_EXCERPT_BYTES);
         return Err(format!(
-            "git {} failed: {}",
-            args.first().copied().unwrap_or(""),
-            stderr.trim()
+            "git {command} failed: {excerpt}{}",
+            if excerpt_truncated || stderr.exceeded {
+                "… [stderr truncated]"
+            } else {
+                ""
+            }
         ));
+    }
+    for (stream, exceeded) in [("stdout", stdout.exceeded), ("stderr", stderr.exceeded)] {
+        if exceeded {
+            return Err(format!(
+                "git {command} {stream} exceeded the {MAX_GIT_OUTPUT_BYTES} byte limit; refusing to use truncated output"
+            ));
+        }
     }
     // Diffs carry file content in whatever encoding the file used (Latin-1,
     // Shift_JIS, ...). Decode lossily (invalid bytes -> U+FFFD) so one legacy
     // file cannot abort mining the whole history; the mapping is deterministic.
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout.bytes).into_owned())
 }
 
 /// Raw commit metadata before diff parsing.
@@ -374,6 +452,20 @@ pub fn collect_source(repo: &Path, id: &str) -> Result<Option<Commit>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_reader_keeps_exact_cap_and_flags_only_overrun() {
+        let exact = vec![b'x'; MAX_GIT_OUTPUT_BYTES];
+        let captured = read_capped(exact.as_slice()).unwrap();
+        assert_eq!(captured.bytes, exact);
+        assert!(!captured.exceeded);
+
+        let mut over = exact.clone();
+        over.push(b'y');
+        let captured = read_capped(over.as_slice()).unwrap();
+        assert_eq!(captured.bytes, exact);
+        assert!(captured.exceeded);
+    }
 
     #[test]
     fn parse_metadata_timestamp_fallback_pinned() {

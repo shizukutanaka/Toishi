@@ -90,6 +90,19 @@ pub fn date_from_unix(ts: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Truncate at a byte limit without splitting a UTF-8 character.
+pub(crate) fn truncate_utf8_at_byte_limit(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
 /// Escape a string for inclusion in a JSON string literal (RFC 8259 subset:
 /// quotes, backslash, and control characters).
 pub fn json_escape(s: &str) -> String {

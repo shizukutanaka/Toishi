@@ -844,6 +844,58 @@ fn control_separator_in_manifest_diff_cannot_inject_commit_records() {
 }
 
 #[test]
+fn oversized_git_output_fails_with_reason_and_normal_output_still_reads() {
+    let base = temp_dir("git-output-cap");
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"], "2026-01-01T00:00:00Z");
+    git(
+        &repo,
+        &["config", "user.email", "dev@example.com"],
+        "2026-01-01T00:00:00Z",
+    );
+    git(
+        &repo,
+        &["config", "user.name", "Dev"],
+        "2026-01-01T00:00:00Z",
+    );
+
+    write(&repo, "small.txt", "small = 1\n");
+    commit_all(&repo, "fix: small change", "2026-01-01T00:00:00Z");
+    let normal_out = base.join("normal-out");
+    let normal = run_mine(&repo, &normal_out, &["--support", "1"]);
+    assert!(
+        normal.status.success(),
+        "normal-sized git output no longer reads: {}",
+        String::from_utf8_lossy(&normal.stderr)
+    );
+    assert!(String::from_utf8_lossy(&normal.stdout).contains("scanned 1 commits"));
+
+    // The file content alone exceeds the 1 MiB output cap; the unified-diff
+    // headers only make the git output larger.
+    let mut big = "x".repeat(1_048_576 + 1024);
+    big.push('\n');
+    write(&repo, "big.txt", &big);
+    commit_all(&repo, "fix: oversized diff", "2026-01-02T00:00:00Z");
+
+    let limited_out = base.join("limited-out");
+    let limited = run_mine(&repo, &limited_out, &["--support", "1"]);
+    assert_eq!(limited.status.code(), Some(1), "{limited:?}");
+    let stderr = String::from_utf8_lossy(&limited.stderr);
+    assert!(
+        stderr.contains("git show stdout exceeded the 1048576 byte limit"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("refusing to use truncated output"),
+        "{stderr}"
+    );
+    assert!(!limited_out.exists(), "partial output must not be written");
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
 fn local_llm_refinement_succeeds_when_command_never_reads_stdin() {
     let prompt = "x".repeat(2 * 1024 * 1024);
     let refined = toishi::llm::run_local_llm(
