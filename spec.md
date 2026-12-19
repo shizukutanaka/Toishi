@@ -33,10 +33,14 @@ locale, and platform, every invocation pins its environment:
 - flags: `-c core.quotePath=false -c diff.mnemonicPrefix=false
   -c core.autocrlf=false -c i18n.logOutputEncoding=UTF-8`
 
-Commit metadata is `%H` (hash), `%ct` (committer time, Unix seconds), and
-`%s` (subject), separated by control characters (`0x1E`/`0x1F`) that
-cannot appear in a subject. Only fix/feat commits (see §2.1) have their
-diffs collected.
+Commit metadata is emitted one record per line as `%H` (hash), `%ct`
+(committer time, Unix seconds), and `%s` (subject). `0x1F` delimits only
+the fixed hash/timestamp fields; the single-line subject is the trailing
+field, so control characters in it (including `0x1E` or additional `0x1F`
+bytes) remain subject text rather than reshaping the record. Only fix/feat
+commits (see §2.1) have their diffs collected. Dependency-manifest scanning
+first enumerates `%H`/`%ct` records over the manifest pathspecs, then
+fetches each commit's manifest-restricted diff separately.
 
 Git output is decoded as UTF-8 lossily: bytes that are not valid UTF-8
 (files in Latin-1, Shift_JIS, ...) become U+FFFD instead of aborting the
