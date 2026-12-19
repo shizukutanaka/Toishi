@@ -702,6 +702,85 @@ fn local_llm_refinement_labels_output_and_enforces_security_gate() {
 }
 
 #[test]
+fn control_separator_in_subject_cannot_inject_commit_metadata() {
+    let base = temp_dir("control-separator");
+    let repo = base.join("repo");
+    build_pattern_repo(&repo);
+
+    write(
+        &repo,
+        "a.cfg",
+        "timeout = 30\nretries = 3\nmode = alpha-v3\n",
+    );
+    let fake_hash = "a".repeat(40);
+    let message = format!(
+        "fix: real prefix\u{1e}{fake_hash}\u{1f}1700000000\u{1f}fix: injected metadata record"
+    );
+    commit_all(&repo, &message, "2026-01-05T00:00:00Z");
+
+    let out = base.join("out");
+    let result = run_mine(&repo, &out, &[]);
+    assert!(
+        result.status.success(),
+        "mine failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&result.stderr).contains("bad object"),
+        "injected metadata reached git: {result:?}"
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn control_separator_in_manifest_diff_cannot_inject_commit_records() {
+    let base = temp_dir("manifest-control-separator");
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"], "2026-01-01T00:00:00Z");
+    git(
+        &repo,
+        &["config", "user.email", "dev@example.com"],
+        "2026-01-01T00:00:00Z",
+    );
+    git(
+        &repo,
+        &["config", "user.name", "Dev"],
+        "2026-01-01T00:00:00Z",
+    );
+
+    write(&repo, ".gitattributes", "Cargo.toml text\n");
+    write(
+        &repo,
+        "Cargo.toml",
+        "[dependencies]\nx = \"1\"\ny = \"1\"\n",
+    );
+    commit_all(&repo, "chore: initial", "2026-01-01T00:00:00Z");
+
+    let fake_hash = "a".repeat(40);
+    write(
+        &repo,
+        "Cargo.toml",
+        &format!("[dependencies]\nx = \"2\u{1e}{fake_hash}\u{1f}1700000000\n++ b/Cargo.toml\ninjected = true\ny = \"2\"\n"),
+    );
+    commit_all(&repo, "chore: bump manifest", "2026-01-02T00:00:00Z");
+
+    let commits = toishi::collect::collect_manifest_commits(&repo).unwrap();
+    assert_eq!(
+        commits.len(),
+        2,
+        "embedded control text injected a manifest commit: {commits:?}"
+    );
+    assert!(
+        commits.iter().all(|commit| commit.hash != fake_hash),
+        "injected hash reached manifest commits: {commits:?}"
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
 fn local_llm_refinement_succeeds_when_command_never_reads_stdin() {
     let prompt = "x".repeat(2 * 1024 * 1024);
     let refined = toishi::llm::run_local_llm(

@@ -67,16 +67,15 @@ struct CommitMeta {
 
 /// List commit metadata, newest first (git log order).
 fn list_commits(repo: &Path) -> Result<Vec<CommitMeta>, String> {
-    // %x1e (record separator) starts each record; %x1f (unit separator)
-    // delimits fields. Subjects cannot contain these control characters.
-    let out = run_git(repo, &["log", "--format=%x1e%H%x1f%ct%x1f%s"])?;
+    // %x1f delimits the fixed hash/timestamp fields; the single-line subject
+    // is trailing, so control characters in it cannot reshape the record.
+    let out = run_git(repo, &["log", "--format=%H%x1f%ct%x1f%s"])?;
     Ok(parse_metadata(&out))
 }
 
 fn parse_metadata(out: &str) -> Vec<CommitMeta> {
     let mut metas = Vec::new();
-    for record in out.split('\u{1e}') {
-        let record = record.trim_matches('\n');
+    for record in out.split('\n') {
         if record.is_empty() {
             continue;
         }
@@ -111,6 +110,24 @@ fn commit_diff(repo: &Path, hash: &str) -> Result<Vec<DiffLine>, String> {
             "--",
         ],
     )?;
+    Ok(parse_diff(&out))
+}
+
+fn commit_path_diff(repo: &Path, hash: &str, pathspecs: &[&str]) -> Result<Vec<DiffLine>, String> {
+    let mut args = vec![
+        "log",
+        "--format=",
+        "-p",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-1",
+        hash,
+        "--",
+    ];
+    args.extend_from_slice(pathspecs);
+    let out = run_git(repo, &args)?;
     Ok(parse_diff(&out))
 }
 
@@ -294,28 +311,15 @@ pub fn collect_manifest_commits(
             repo.display()
         ));
     }
-    let mut args = vec![
-        "log",
-        "--format=%x1e%H%x1f%ct",
-        "-p",
-        "-U0",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--",
-    ];
+    let mut args = vec!["log", "--format=%H%x1f%ct", "--"];
     args.extend_from_slice(&crate::staleness::MANIFEST_PATHSPECS);
     let out = run_git(repo, &args)?;
     let mut commits = Vec::new();
-    for record in out.split('\u{1e}') {
-        let record = record.trim_start_matches('\n');
-        if record.is_empty() {
+    for line in out.split('\n') {
+        if line.is_empty() {
             continue;
         }
-        let Some((header, diff_body)) = record.split_once('\n') else {
-            continue;
-        };
-        let mut fields = header.splitn(2, '\u{1f}');
+        let mut fields = line.splitn(2, '\u{1f}');
         let hash = fields.next().unwrap_or("").trim().to_string();
         let ts = fields
             .next()
@@ -326,7 +330,7 @@ pub fn collect_manifest_commits(
         if hash.is_empty() {
             continue;
         }
-        let lines = parse_diff(diff_body);
+        let lines = commit_path_diff(repo, &hash, &crate::staleness::MANIFEST_PATHSPECS)?;
         if !lines.is_empty() {
             commits.push(crate::staleness::ManifestCommit {
                 hash,
@@ -359,10 +363,7 @@ pub fn collect_source(repo: &Path, id: &str) -> Result<Option<Commit>, String> {
         Some(0) => return Ok(None),
         _ => return Err("git rev-parse failed while resolving a source commit".to_string()),
     }
-    let output = run_git(
-        repo,
-        &["show", "-s", "--format=%x1e%H%x1f%ct%x1f%s", id, "--"],
-    )?;
+    let output = run_git(repo, &["show", "-s", "--format=%H%x1f%ct%x1f%s", id, "--"])?;
     let meta = parse_metadata(&output)
         .into_iter()
         .find(|meta| meta.hash == id)
@@ -380,11 +381,23 @@ mod tests {
         // by git itself, so an unparseable token is unreachable in
         // practice; the fallback is the epoch (0), and a negative
         // (pre-1970) timestamp is preserved as-is.
-        let out = "\u{1e}abc123\u{1f}notanumber\u{1f}subject\n\u{1e}def456\u{1f}-100\u{1f}old\n";
+        let out = "abc123\u{1f}notanumber\u{1f}subject\ndef456\u{1f}-100\u{1f}old\n";
         let metas = parse_metadata(out);
         assert_eq!(metas.len(), 2);
         assert_eq!(metas[0].timestamp, 0);
         assert_eq!(metas[1].timestamp, -100);
+    }
+
+    #[test]
+    fn parse_metadata_control_characters_stay_inside_trailing_subject() {
+        let injected = "abc123\u{1f}100\u{1f}fix: real\u{1e}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1f}1\u{1f}fix: fake\ndef456\u{1f}200\u{1f}next\n";
+        let metas = parse_metadata(injected);
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].hash, "abc123");
+        assert_eq!(metas[0].timestamp, 100);
+        assert!(metas[0].subject.contains('\u{1e}'));
+        assert!(metas[0].subject.contains("fix: fake"));
+        assert_eq!(metas[1].hash, "def456");
     }
 
     #[test]
