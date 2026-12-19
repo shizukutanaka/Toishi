@@ -155,6 +155,17 @@ fn mines_a_skill_and_is_deterministic() {
         tree1.keys().collect::<Vec<_>>()
     );
     assert!(tree1.contains_key("registry.jsonl"));
+    let transient_entries: Vec<_> = fs::read_dir(&base)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".toishi-write-")
+        })
+        .collect();
+    assert!(transient_entries.is_empty(), "staging cleanup failed");
 
     let skill_md = String::from_utf8(tree1[skill_files[0]].clone()).unwrap();
     assert!(skill_md.contains("name: raise-timeout-and-retries"));
@@ -422,6 +433,42 @@ fn remining_same_output_removes_stale_skill() {
 
     assert!(!skill_dir.exists());
     assert_eq!(fs::read_to_string(out.join("registry.jsonl")).unwrap(), "");
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn failed_remining_preserves_previous_output() {
+    let base = temp_dir("remining-failure");
+    let repo = base.join("repo");
+    build_pattern_repo(&repo);
+    let out = base.join("out");
+
+    let first = run_mine(&repo, &out, &["--support", "2"]);
+    assert!(
+        first.status.success(),
+        "first mine failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let skill_dir = out.join("raise-timeout-and-retries");
+    let original_skill = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+    let original_sources = fs::read_to_string(skill_dir.join("sources.txt")).unwrap();
+    let original_registry = fs::read_to_string(out.join("registry.jsonl")).unwrap();
+
+    assert_eq!(original_registry.lines().count(), 1);
+    fs::remove_file(out.join("registry.jsonl")).unwrap();
+    fs::create_dir_all(out.join("registry.jsonl")).unwrap();
+    let second = run_mine(&repo, &out, &["--support", "99"]);
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+        original_skill
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("sources.txt")).unwrap(),
+        original_sources
+    );
+    assert!(out.join("registry.jsonl").is_dir());
     fs::remove_dir_all(&base).ok();
 }
 
