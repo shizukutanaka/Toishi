@@ -1141,12 +1141,28 @@ fn extract_string(line: &str, key: &str) -> Option<String> {
                 't' => out.push('\t'),
                 'r' => out.push('\r'),
                 'u' => {
-                    let mut hex = String::new();
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
+                    fn hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+                        let mut cp = 0;
+                        for _ in 0..4 {
+                            cp = cp * 16 + chars.next()?.to_digit(16)?;
+                        }
+                        Some(cp)
                     }
-                    let cp = u32::from_str_radix(&hex, 16).ok()?;
-                    let decoded = char::from_u32(cp)?;
+
+                    let cp = hex4(&mut chars)?;
+                    let decoded = if (0xd800..=0xdbff).contains(&cp) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = hex4(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        let combined = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                        char::from_u32(combined)?
+                    } else {
+                        char::from_u32(cp)?
+                    };
                     out.push(decoded);
                 }
                 other => out.push(other),
@@ -1670,13 +1686,22 @@ mod tests {
 
     #[test]
     fn extract_string_rejects_invalid_unicode_escapes() {
-        // Surrogate values (paired or lone), non-hex digits, and truncated
-        // escapes are not decodable without surrogate-pair handling; the
-        // whole field is treated as missing rather than silently corrupted.
+        // Lone surrogate values, non-hex digits, and truncated escapes are
+        // not decodable; the whole field is treated as missing rather than
+        // silently corrupted. A well-formed pair decodes to its scalar.
         let lone_surrogate = r#"{"skill":"a","stale_reason":"x\ud800y"}"#;
         assert_eq!(extract_string(lone_surrogate, "stale_reason"), None);
+        let lone_low_surrogate = r#"{"skill":"a","stale_reason":"x\udc00y"}"#;
+        assert_eq!(extract_string(lone_low_surrogate, "stale_reason"), None);
+        let high_then_bmp = r#"{"skill":"a","stale_reason":"x\ud83d\u0041y"}"#;
+        assert_eq!(extract_string(high_then_bmp, "stale_reason"), None);
+        let high_then_other_escape = r#"{"skill":"a","stale_reason":"x\ud83d\ny"}"#;
+        assert_eq!(extract_string(high_then_other_escape, "stale_reason"), None);
         let surrogate_pair = r#"{"skill":"a","stale_reason":"x\ud83d\ude00y"}"#;
-        assert_eq!(extract_string(surrogate_pair, "stale_reason"), None);
+        assert_eq!(
+            extract_string(surrogate_pair, "stale_reason").as_deref(),
+            Some("x\u{1f600}y")
+        );
         let bad_hex = r#"{"skill":"a","stale_reason":"x\u00zgy"}"#;
         assert_eq!(extract_string(bad_hex, "stale_reason"), None);
         let truncated = r#"{"skill":"a","stale_reason":"x\u01"}"#;
@@ -1687,6 +1712,31 @@ mod tests {
             extract_string(boundary, "stale_reason").as_deref(),
             Some("\u{0}\u{d7ff}\u{e000}\u{ffff}")
         );
+    }
+
+    #[test]
+    fn extract_string_decodes_unicode_surrogate_pairs() {
+        let line = r#"{"skill":"a","stale_reason":"\ud83d\ude00\ud800\udfff"}"#;
+        assert_eq!(
+            extract_string(line, "stale_reason").as_deref(),
+            Some("\u{1f600}\u{103ff}")
+        );
+    }
+
+    #[test]
+    fn parse_registry_preserves_surrogate_pair_escaped_skill() {
+        let content = concat!(
+            r#"{"skill":"plain-skill","confidence":0.500,"last_verified":"2026-01-01","stability":0.500,"usage_count":0,"success_rate":0.000,"stale":false}"#,
+            "\n",
+            r#"{"skill":"astral-\ud83d\ude00","confidence":0.500,"last_verified":"2026-01-01","stability":0.500,"usage_count":0,"success_rate":0.000,"stale":false}"#,
+            "\n"
+        );
+
+        let entries = parse_registry(content);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].skill, "plain-skill");
+        assert_eq!(entries[1].skill, "astral-\u{1f600}");
     }
 
     #[test]
