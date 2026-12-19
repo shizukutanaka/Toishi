@@ -25,7 +25,7 @@ use crate::cluster::Cluster;
 use crate::{date_from_unix, json_escape, Commit, CommitPattern};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Maximum length of a skill name.
 pub const MAX_NAME_LEN: usize = 64;
@@ -644,8 +644,376 @@ pub fn rejection_line(rejection: &Rejection) -> String {
     )
 }
 
+/// A filesystem object moved aside during output replacement. Keeping the
+/// original path beside its backup lets a failed commit restore byte-for-byte
+/// what the previous run had, in reverse order.
+struct BackupEntry {
+    original: PathBuf,
+    backup: PathBuf,
+}
+
+/// Commit progress used for rollback. All generated content is complete in
+/// the staging directory before any of these paths are mutated.
+#[derive(Default)]
+struct OutputCommitState {
+    backups: Vec<BackupEntry>,
+    installed_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+}
+
+fn remove_path_best_effort(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            fs::remove_dir_all(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+        }
+        Ok(_) => {
+            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+impl OutputCommitState {
+    /// Undo a partially committed replacement. This is best-effort because
+    /// rollback itself can encounter filesystem errors; every failure is
+    /// reported and the work directory is retained in that case so the backup
+    /// objects are not discarded.
+    fn rollback(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for path in self.installed_files.iter().rev() {
+            if let Err(e) = remove_path_best_effort(path) {
+                errors.push(e);
+            }
+        }
+        for entry in self.backups.iter().rev() {
+            if entry.original.exists() || fs::symlink_metadata(&entry.original).is_ok() {
+                if let Err(e) = remove_path_best_effort(&entry.original) {
+                    errors.push(e);
+                    continue;
+                }
+            }
+            if let Err(e) = fs::rename(&entry.backup, &entry.original) {
+                errors.push(format!(
+                    "cannot restore {} from {}: {e}",
+                    entry.original.display(),
+                    entry.backup.display()
+                ));
+            }
+        }
+        for path in self.created_dirs.iter().rev() {
+            match fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("cannot remove {}: {e}", path.display())),
+            }
+        }
+        errors
+    }
+}
+
+/// Create a private work directory. The sibling location is preferred because
+/// it keeps transient state outside the output tree; if that location is not
+/// writable, the fallback is a hidden entry inside the canonical output
+/// directory. Both locations are on the output filesystem in ordinary use, so
+/// renames do not become copies.
+fn create_output_work_dir(out_dir: &Path) -> Result<PathBuf, String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let canonical_out = fs::canonicalize(out_dir)
+        .map_err(|e| format!("cannot inspect output dir {}: {e}", out_dir.display()))?;
+    let parent = canonical_out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut errors = Vec::new();
+    for base in [parent, canonical_out.as_path()] {
+        for _ in 0..100 {
+            let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let candidate = base.join(format!(".toishi-write-{}-{sequence}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", candidate.display()));
+                    break;
+                }
+            }
+        }
+    }
+    let detail = if errors.is_empty() {
+        "too many collisions".to_string()
+    } else {
+        errors.join("; ")
+    };
+    Err(format!(
+        "cannot create output staging dir beside or inside {}: {detail}",
+        out_dir.display()
+    ))
+}
+
+/// Check a path that must be replaceable by a regular output file. This is
+/// not a write permission proof; it only catches shape errors that can be
+/// known before any output is mutated.
+fn preflight_replaceable_file(path: &Path, error_label: &str) -> Result<(), String> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            Err(format!("{error_label}: {} is a directory", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+/// Detect failures that are knowable before the commit phase. Most importantly
+/// this preserves the historical failure when a generated file path is blocked
+/// by a directory, but now it does so before any previous output is touched.
+fn preflight_output_paths(
+    out_dir: &Path,
+    sorted: &[&SkillFile],
+    rejections: &[Rejection],
+) -> Result<(), String> {
+    for skill in sorted {
+        let dir = out_dir.join(&skill.name);
+        match fs::metadata(&dir) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "cannot create skill dir {}: not a directory",
+                    dir.display()
+                ))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect skill dir {}: {e}", dir.display())),
+        }
+        preflight_replaceable_file(
+            &dir.join("SKILL.md"),
+            &format!("cannot write SKILL.md for {}", skill.name),
+        )?;
+        preflight_replaceable_file(
+            &dir.join(SOURCES_FILE),
+            &format!("cannot write {SOURCES_FILE} for {}", skill.name),
+        )?;
+    }
+    preflight_replaceable_file(
+        &out_dir.join("registry.jsonl"),
+        "cannot write registry.jsonl",
+    )?;
+    let rejected_label = if rejections.is_empty() {
+        "cannot remove rejected.jsonl"
+    } else {
+        "cannot write rejected.jsonl"
+    };
+    preflight_replaceable_file(&out_dir.join("rejected.jsonl"), rejected_label)?;
+    Ok(())
+}
+
+/// Write every generated byte into the staging tree. Nothing under `out_dir`
+/// is mutated in this phase, so ordinary write failures leave the previous
+/// output exactly as it was.
+fn stage_new_outputs(
+    work_dir: &Path,
+    sorted: &[&SkillFile],
+    rejections: &[Rejection],
+) -> Result<PathBuf, String> {
+    let stage = work_dir.join("stage");
+    let staged_skills = stage.join("skills");
+    fs::create_dir_all(&staged_skills).map_err(|e| {
+        format!(
+            "cannot create output staging dir {}: {e}",
+            staged_skills.display()
+        )
+    })?;
+    for skill in sorted {
+        let dir = staged_skills.join(&skill.name);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create staging skill dir {}: {e}", dir.display()))?;
+        fs::write(dir.join("SKILL.md"), &skill.content)
+            .map_err(|e| format!("cannot write SKILL.md for {}: {e}", skill.name))?;
+        fs::write(dir.join(SOURCES_FILE), &skill.sources)
+            .map_err(|e| format!("cannot write {SOURCES_FILE} for {}: {e}", skill.name))?;
+    }
+
+    let mut registry = String::new();
+    for skill in sorted {
+        registry.push_str(&registry_line(skill));
+        registry.push('\n');
+    }
+    fs::write(stage.join("registry.jsonl"), registry)
+        .map_err(|e| format!("cannot write registry.jsonl: {e}"))?;
+    if !rejections.is_empty() {
+        let mut rejected = String::new();
+        for rejection in rejections {
+            rejected.push_str(&rejection_line(rejection));
+            rejected.push('\n');
+        }
+        fs::write(stage.join("rejected.jsonl"), rejected)
+            .map_err(|e| format!("cannot write rejected.jsonl: {e}"))?;
+    }
+    Ok(stage)
+}
+
+/// Move an existing filesystem object into the backup tree. Missing objects
+/// are normal (for example, a first write) and are simply not backed up.
+fn move_existing_to_backup(
+    original: &Path,
+    backup: &Path,
+    expect_dir: bool,
+    state: &mut OutputCommitState,
+) -> Result<(), String> {
+    match fs::symlink_metadata(original) {
+        Ok(metadata) => {
+            let is_dir = metadata.file_type().is_dir();
+            if is_dir != expect_dir {
+                let expectation = if expect_dir { "directory" } else { "file" };
+                return Err(format!(
+                    "cannot replace {}: expected a {expectation}",
+                    original.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", original.display())),
+    }
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create output backup dir {}: {e}", parent.display()))?;
+    }
+    fs::rename(original, backup).map_err(|e| {
+        format!(
+            "cannot move existing output {} aside: {e}",
+            original.display()
+        )
+    })?;
+    state.backups.push(BackupEntry {
+        original: original.to_path_buf(),
+        backup: backup.to_path_buf(),
+    });
+    Ok(())
+}
+
+fn install_staged_file(
+    staged: &Path,
+    target: &Path,
+    label: &str,
+    state: &mut OutputCommitState,
+) -> Result<(), String> {
+    fs::rename(staged, target).map_err(|e| format!("{label}: {e}"))?;
+    state.installed_files.push(target.to_path_buf());
+    Ok(())
+}
+
+/// Replace the managed output objects after every generated byte has been
+/// staged. Existing objects are first moved aside rather than deleted; on any
+/// error, the caller rolls back the partial commit from those backups.
+fn commit_staged_outputs(
+    out_dir: &Path,
+    work_dir: &Path,
+    stage: &Path,
+    sorted: &[&SkillFile],
+    rejections: &[Rejection],
+    stale_dirs: &[PathBuf],
+    state: &mut OutputCommitState,
+) -> Result<(), String> {
+    let backup = work_dir.join("backup");
+
+    move_existing_to_backup(
+        &out_dir.join("registry.jsonl"),
+        &backup.join("root/registry.jsonl"),
+        false,
+        state,
+    )?;
+    move_existing_to_backup(
+        &out_dir.join("rejected.jsonl"),
+        &backup.join("root/rejected.jsonl"),
+        false,
+        state,
+    )?;
+
+    for (index, dir) in stale_dirs.iter().enumerate() {
+        move_existing_to_backup(
+            dir,
+            &backup.join("stale").join(index.to_string()),
+            true,
+            state,
+        )?;
+    }
+
+    for (index, skill) in sorted.iter().enumerate() {
+        let dir = out_dir.join(&skill.name);
+        match fs::metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "cannot create skill dir {}: not a directory",
+                    dir.display()
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("cannot create skill dir {}: {e}", dir.display()))?;
+                state.created_dirs.push(dir.clone());
+            }
+            Err(e) => return Err(format!("cannot inspect skill dir {}: {e}", dir.display())),
+        }
+
+        let skill_backup = backup.join("skills").join(index.to_string());
+        move_existing_to_backup(
+            &dir.join("SKILL.md"),
+            &skill_backup.join("SKILL.md"),
+            false,
+            state,
+        )?;
+        move_existing_to_backup(
+            &dir.join(SOURCES_FILE),
+            &skill_backup.join(SOURCES_FILE),
+            false,
+            state,
+        )?;
+    }
+
+    for skill in sorted.iter() {
+        let staged_dir = stage.join("skills").join(&skill.name);
+        let dir = out_dir.join(&skill.name);
+        install_staged_file(
+            &staged_dir.join("SKILL.md"),
+            &dir.join("SKILL.md"),
+            &format!("cannot write SKILL.md for {}", skill.name),
+            state,
+        )?;
+        install_staged_file(
+            &staged_dir.join(SOURCES_FILE),
+            &dir.join(SOURCES_FILE),
+            &format!("cannot write {SOURCES_FILE} for {}", skill.name),
+            state,
+        )?;
+    }
+
+    install_staged_file(
+        &stage.join("registry.jsonl"),
+        &out_dir.join("registry.jsonl"),
+        "cannot write registry.jsonl",
+        state,
+    )?;
+    if !rejections.is_empty() {
+        install_staged_file(
+            &stage.join("rejected.jsonl"),
+            &out_dir.join("rejected.jsonl"),
+            "cannot write rejected.jsonl",
+            state,
+        )?;
+    }
+    Ok(())
+}
+
 /// Write skills, registry.jsonl, and rejected.jsonl into `out_dir`.
 /// Skills are written in name order so the registry is sorted and stable.
+///
+/// The replacement is all-or-nothing with respect to ordinary write failures:
+/// the complete new output is staged beside the output directory first, then
+/// existing managed objects are moved aside and staged files are renamed into
+/// place. If committing fails, the moved objects are restored before the error
+/// is returned. Unrelated entries in `out_dir` remain untouched, as before.
 pub fn write_outputs(
     out_dir: &Path,
     skills: &[SkillFile],
@@ -695,42 +1063,43 @@ pub fn write_outputs(
         }
     }
     stale_dirs.sort();
-    for dir in stale_dirs {
-        fs::remove_dir_all(&dir)
-            .map_err(|e| format!("cannot remove stale skill dir {}: {e}", dir.display()))?;
+
+    preflight_output_paths(out_dir, &sorted, rejections)?;
+    let work_dir = create_output_work_dir(out_dir)?;
+    let stage = match stage_new_outputs(&work_dir, &sorted, rejections) {
+        Ok(stage) => stage,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(error);
+        }
+    };
+
+    let mut state = OutputCommitState::default();
+    if let Err(error) = commit_staged_outputs(
+        out_dir,
+        &work_dir,
+        &stage,
+        &sorted,
+        rejections,
+        &stale_dirs,
+        &mut state,
+    ) {
+        let rollback_errors = state.rollback();
+        if rollback_errors.is_empty() {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(error);
+        }
+        return Err(format!(
+            "{error}; rollback incomplete (backup retained at {}): {}",
+            work_dir.display(),
+            rollback_errors.join("; ")
+        ));
     }
 
-    for skill in &sorted {
-        let dir = out_dir.join(&skill.name);
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create skill dir {}: {e}", dir.display()))?;
-        fs::write(dir.join("SKILL.md"), &skill.content)
-            .map_err(|e| format!("cannot write SKILL.md for {}: {e}", skill.name))?;
-        fs::write(dir.join(SOURCES_FILE), &skill.sources)
-            .map_err(|e| format!("cannot write {SOURCES_FILE} for {}: {e}", skill.name))?;
-    }
-    let mut registry = String::new();
-    for skill in &sorted {
-        registry.push_str(&registry_line(skill));
-        registry.push('\n');
-    }
-    fs::write(out_dir.join("registry.jsonl"), registry)
-        .map_err(|e| format!("cannot write registry.jsonl: {e}"))?;
-    if !rejections.is_empty() {
-        let mut rejected = String::new();
-        for rejection in rejections {
-            rejected.push_str(&rejection_line(rejection));
-            rejected.push('\n');
-        }
-        fs::write(out_dir.join("rejected.jsonl"), rejected)
-            .map_err(|e| format!("cannot write rejected.jsonl: {e}"))?;
-    } else {
-        match fs::remove_file(out_dir.join("rejected.jsonl")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove rejected.jsonl: {e}")),
-        }
-    }
+    // Backup deletion is deliberately best-effort: the output is already
+    // complete at this point, and a cleanup failure must not misreport a
+    // successful replacement as a failed one. Normal cleanup leaves no trace.
+    let _ = fs::remove_dir_all(&work_dir);
     Ok(())
 }
 
@@ -958,6 +1327,66 @@ mod tests {
     }
 
     #[test]
+    fn failed_rewrite_preserves_previous_outputs() {
+        let out = temp_output_dir("failed-rewrite");
+        write_outputs(&out, &[test_skill("alpha-skill", "alpha\n")], &[]).unwrap();
+        let original_skill = std::fs::read_to_string(out.join("alpha-skill/SKILL.md")).unwrap();
+        let original_sources =
+            std::fs::read_to_string(out.join("alpha-skill").join(SOURCES_FILE)).unwrap();
+        let original_registry = std::fs::read_to_string(out.join("registry.jsonl")).unwrap();
+
+        let blocked = out.join("beta-skill/SKILL.md");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let result = write_outputs(&out, &[test_skill("beta-skill", "beta\n")], &[]);
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(out.join("alpha-skill/SKILL.md")).unwrap(),
+            original_skill
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("alpha-skill").join(SOURCES_FILE)).unwrap(),
+            original_sources
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("registry.jsonl")).unwrap(),
+            original_registry
+        );
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_previous_outputs_after_commit_failure() {
+        let out = temp_output_dir("commit-rollback");
+        write_outputs(&out, &[test_skill("alpha-skill", "alpha\n")], &[]).unwrap();
+        let original_skill = std::fs::read_to_string(out.join("alpha-skill/SKILL.md")).unwrap();
+        let original_registry = std::fs::read_to_string(out.join("registry.jsonl")).unwrap();
+
+        // A dangling symlink is not a directory, but create_dir_all cannot
+        // create over it either. The failure therefore happens after the
+        // commit phase has begun, exercising backup restoration rather than
+        // only the preflight path.
+        std::os::unix::fs::symlink(out.join("missing-target"), out.join("beta-skill")).unwrap();
+        let result = write_outputs(&out, &[test_skill("beta-skill", "beta\n")], &[]);
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(out.join("alpha-skill/SKILL.md")).unwrap(),
+            original_skill
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("registry.jsonl")).unwrap(),
+            original_registry
+        );
+        assert!(std::fs::symlink_metadata(out.join("beta-skill"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
     fn empty_rejections_remove_stale_rejected_file() {
         let out = temp_output_dir("rejected-cleanup");
         let rejection = Rejection {
@@ -997,6 +1426,7 @@ mod tests {
         std::fs::create_dir_all(&manifest_only).unwrap();
         std::fs::write(manifest_only.join(SOURCES_FILE), "stale manifest\n").unwrap();
 
+        std::fs::write(out.join("keep-skill/user-note.txt"), "keep in skill dir\n").unwrap();
         write_outputs(&out, &[test_skill("keep-skill", "new\n")], &[]).unwrap();
 
         assert!(!out.join("stale-skill").exists());
@@ -1004,6 +1434,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(out.join("keep-skill/SKILL.md")).unwrap(),
             "new\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("keep-skill/user-note.txt")).unwrap(),
+            "keep in skill dir\n"
         );
         assert_eq!(
             std::fs::read_to_string(out.join("notes.txt")).unwrap(),
