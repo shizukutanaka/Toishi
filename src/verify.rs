@@ -91,10 +91,13 @@ fn verify(name: &str, opts: &Options) -> Result<(usize, bool), String> {
         return Ok((commits.len(), false));
     }
     // If the on-disk skill explicitly labels its description as `local-llm`,
-    // verify that the frontmatter `name:` and the entire deterministic body match.
+    // verify that the frontmatter `name:` and the entire deterministic body match,
+    // and apply the write-side security gate to the labeled description.
     if let Ok(actual_str) = std::str::from_utf8(&actual) {
-        if matches_with_local_llm_description(actual_str, &expected) {
-            return Ok((commits.len(), true));
+        match matches_with_local_llm_description(actual_str, &expected) {
+            Ok(true) => return Ok((commits.len(), true)),
+            Err(err) => return Err(err),
+            Ok(false) => {}
         }
     }
     Err("SKILL.md does not match the replayed source commits".to_string())
@@ -106,24 +109,33 @@ fn split_frontmatter(doc: &str) -> Option<(&str, &str)> {
     Some((&rest[..end], &rest[end + 5..]))
 }
 
-fn matches_with_local_llm_description(actual: &str, expected: &str) -> bool {
+fn matches_with_local_llm_description(actual: &str, expected: &str) -> Result<bool, String> {
     let (Some((actual_fm, actual_body)), Some((expected_fm, expected_body))) =
         (split_frontmatter(actual), split_frontmatter(expected))
     else {
-        return false;
+        return Ok(false);
     };
-    if actual_body != expected_body {
-        return false;
-    }
     let has_llm_label = actual_fm
         .lines()
         .any(|l| l == format!("description_source: {}", toishi::llm::LOCAL_LLM_SOURCE));
     if !has_llm_label {
-        return false;
+        return Ok(false);
+    }
+    let description = actual_fm
+        .lines()
+        .find_map(|l| l.strip_prefix("description: "))
+        .ok_or_else(|| "local-llm labeled SKILL.md has no description to check".to_string())?;
+    toishi::llm::clean_llm_description(description)
+        .map_err(|err| format!("local-llm description failed security gate: {err}"))?;
+    if actual_body != expected_body {
+        return Ok(false);
     }
     let actual_name = actual_fm.lines().find(|l| l.starts_with("name: "));
     let expected_name = expected_fm.lines().find(|l| l.starts_with("name: "));
-    actual_name.is_some() && actual_name == expected_name
+    if !(actual_name.is_some() && actual_name == expected_name) {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn parse_sources(source: &str) -> Result<(bool, DiffMode, Vec<&str>), String> {
