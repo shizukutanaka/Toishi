@@ -134,9 +134,14 @@ fn matches_with_local_llm_description(actual: &str, expected: &str) -> Result<bo
     let description = actual_lines[1]
         .strip_prefix("description: ")
         .ok_or_else(|| "local-llm labeled SKILL.md has no description to check".to_string())?;
-    let cleaned = toishi::llm::clean_llm_description(description)
+    let Some(description) = emit::parse_yaml_scalar_literal(description) else {
+        return Ok(false);
+    };
+    let cleaned = toishi::llm::clean_llm_description(&description)
         .map_err(|err| format!("local-llm description failed security gate: {err}"))?;
-    if cleaned != description {
+    if cleaned != description
+        || emit::yaml_scalar(&description) != actual_lines[1]["description: ".len()..]
+    {
         return Ok(false);
     }
     if actual_body != expected_body {
