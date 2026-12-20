@@ -4,10 +4,10 @@
 //! Determinism (spec §1 / §6): git's output depends on the user's gitconfig,
 //! locale, and platform, so every invocation pins the environment:
 //! `GIT_CONFIG_NOSYSTEM=1`, `LC_ALL=C`, and the `-c` flags
-//! `core.quotePath=false`, `diff.mnemonicPrefix=false`,
-//! `core.autocrlf=false`, `i18n.logOutputEncoding=UTF-8`. No network I/O is
-//! performed: `git log` / `git show` operate purely on the local object
-//! database.
+//! quoting, encoding, rename detection, diff algorithm/ordering, submodule,
+//! root-commit, signature, prefix, attributes, and fsmonitor hook behavior.
+//! No network I/O is performed: `git log` / `git show` operate purely on
+//! the local object database.
 
 use crate::{Commit, DiffLine};
 use std::io::Read;
@@ -16,10 +16,23 @@ use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
 
 /// The `-c` configuration pins applied to every git invocation.
-const CONFIG_PINS: [(&str, &str); 4] = [
+const CONFIG_PINS: [(&str, &str); 17] = [
     ("core.quotePath", "false"),
-    ("diff.mnemonicPrefix", "false"),
     ("core.autocrlf", "false"),
+    ("core.attributesFile", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("diff.algorithm", "myers"),
+    ("diff.indentHeuristic", "true"),
+    ("diff.renames", "true"),
+    ("diff.renameLimit", "1000"),
+    ("diff.orderFile", "/dev/null"),
+    ("diff.relative", "false"),
+    ("diff.submodule", "short"),
+    ("diff.ignoreSubmodules", "none"),
+    ("diff.mnemonicPrefix", "false"),
+    ("diff.noprefix", "false"),
+    ("log.showRoot", "true"),
+    ("log.showSignature", "false"),
     ("i18n.logOutputEncoding", "UTF-8"),
 ];
 
