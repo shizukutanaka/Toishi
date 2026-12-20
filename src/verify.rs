@@ -115,24 +115,31 @@ fn matches_with_local_llm_description(actual: &str, expected: &str) -> Result<bo
     else {
         return Ok(false);
     };
-    let has_llm_label = actual_fm
-        .lines()
-        .any(|l| l == format!("description_source: {}", toishi::llm::LOCAL_LLM_SOURCE));
-    if !has_llm_label {
+    let label = format!("description_source: {}", toishi::llm::LOCAL_LLM_SOURCE);
+    let actual_lines: Vec<&str> = actual_fm.lines().collect();
+    let Some(expected_name) = expected_fm.lines().find(|l| l.starts_with("name: ")) else {
+        return Ok(false);
+    };
+    // The nondeterministic exception is only the single description value.
+    // Apart from that value, the writer's frontmatter shape is fixed; allowing
+    // extra or duplicate keys would let an unchecked value shadow the checked
+    // one in a downstream YAML consumer.
+    if actual_lines.len() != 3
+        || actual_lines[0] != expected_name
+        || !actual_lines[1].starts_with("description: ")
+        || actual_lines[2] != label
+    {
         return Ok(false);
     }
-    let description = actual_fm
-        .lines()
-        .find_map(|l| l.strip_prefix("description: "))
+    let description = actual_lines[1]
+        .strip_prefix("description: ")
         .ok_or_else(|| "local-llm labeled SKILL.md has no description to check".to_string())?;
-    toishi::llm::clean_llm_description(description)
+    let cleaned = toishi::llm::clean_llm_description(description)
         .map_err(|err| format!("local-llm description failed security gate: {err}"))?;
-    if actual_body != expected_body {
+    if cleaned != description {
         return Ok(false);
     }
-    let actual_name = actual_fm.lines().find(|l| l.starts_with("name: "));
-    let expected_name = expected_fm.lines().find(|l| l.starts_with("name: "));
-    if !(actual_name.is_some() && actual_name == expected_name) {
+    if actual_body != expected_body {
         return Ok(false);
     }
     Ok(true)

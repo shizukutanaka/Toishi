@@ -16,15 +16,29 @@ TOISHI_DIFF_MODE="${TOISHI_DIFF_MODE:-line}"
 TOISHI_STALE_DAYS="${TOISHI_STALE_DAYS:-365}"
 
 # In PostToolUse mode, only proceed when the Bash tool ran a git commit.
+# Scan bounded chunks with a small overlap instead of copying the payload
+# into a shell variable. The sentinel keeps trailing newlines visible to the
+# command substitution; a truly empty chunk means EOF.
 if [ "$EVENT" = "post-tool-use" ]; then
-    PAYLOAD=""
-    if [ ! -t 0 ]; then
-        PAYLOAD="$(cat)"
+    if [ -t 0 ]; then
+        exit 0
     fi
-    case "$PAYLOAD" in
-        *"git commit"*|*"git merge"*|*"git cherry-pick"*) ;;
-        *) exit 0 ;;
-    esac
+    PAYLOAD_MATCH=0
+    TAIL=""
+    while :; do
+        CHUNK="$(dd bs=1048576 count=1 2>/dev/null; printf x)"
+        CHUNK="${CHUNK%x}"
+        [ -n "$CHUNK" ] || break
+        WINDOW="$TAIL$CHUNK"
+        case "$WINDOW" in
+            *"git commit"*|*"git merge"*|*"git cherry-pick"*)
+                PAYLOAD_MATCH=1
+                break
+                ;;
+        esac
+        TAIL=$(printf '%s' "$WINDOW" | tail -c 64)
+    done
+    [ "$PAYLOAD_MATCH" -eq 1 ] || exit 0
 fi
 
 # Verify binary is available.

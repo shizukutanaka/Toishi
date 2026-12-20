@@ -220,14 +220,14 @@ fn top_path_glob(patterns: &[&CommitPattern]) -> Option<String> {
     if !dirs.is_empty() {
         let refs: Vec<&str> = dirs.iter().map(|s| s.as_str()).collect();
         let top = ranked_counts(refs.into_iter()).into_iter().next()?.0;
-        return Some(format!("{top}/**"));
+        return Some(format!("{}/**", crate::sanitize::strip_controls(&top)));
     }
     if !files.is_empty() {
         let refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
         return ranked_counts(refs.into_iter())
             .into_iter()
             .next()
-            .map(|(f, _)| f);
+            .map(|(f, _)| crate::sanitize::strip_controls(&f));
     }
     None
 }
@@ -1497,6 +1497,15 @@ mod tests {
         assert!((initial_confidence(2) - 0.5).abs() < 1e-9);
         assert!((initial_confidence(3) - 0.6).abs() < 1e-9);
         assert!((initial_confidence(8) - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn path_glob_does_not_emit_decoded_control_characters() {
+        let mut line = norm('-', "legacy_mode = true");
+        line.path = "evi\nl/file.rs".to_string();
+        let (_, pattern) = commit("aaaaaaa", 1, "fix: remove legacy mode", vec![line]);
+
+        assert_eq!(top_path_glob(&[&pattern]).as_deref(), Some("evil/**"));
     }
 
     fn commit(hash: &str, ts: i64, subject: &str, lines: Vec<NormLine>) -> (Commit, CommitPattern) {
