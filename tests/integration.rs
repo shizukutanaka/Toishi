@@ -94,6 +94,89 @@ fn read_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     map
 }
 
+fn run_mine_with_gitconfig(
+    repo: &Path,
+    out: &Path,
+    extra: &[&str],
+    gitconfig: &[(&str, &str)],
+) -> std::process::Output {
+    let mut args = vec![
+        "mine",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_toishi"));
+    command
+        .args(&args)
+        .env("GIT_CONFIG_COUNT", gitconfig.len().to_string());
+    let gnupg = out.parent().unwrap().join("probe-gnupg");
+    fs::create_dir_all(&gnupg).unwrap();
+    command.env("GNUPGHOME", gnupg);
+    for (index, (key, value)) in gitconfig.iter().enumerate() {
+        command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+    command.output().expect("toishi should run")
+}
+
+fn output_facts(output: &std::process::Output) -> (Option<i32>, String, String) {
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn capture_mine(
+    repo: &Path,
+    out: &Path,
+    extra: &[&str],
+    gitconfig: &[(&str, &str)],
+) -> ((Option<i32>, String, String), BTreeMap<String, Vec<u8>>) {
+    let output = run_mine_with_gitconfig(repo, out, extra, gitconfig);
+    let tree = if out.exists() {
+        read_tree(out)
+    } else {
+        BTreeMap::new()
+    };
+    (output_facts(&output), tree)
+}
+
+fn assert_gitconfig_neutral(repo: &Path, out: &Path, gitconfig: &[(&str, &str)]) {
+    assert_gitconfig_neutral_with_args(repo, out, &[], gitconfig);
+}
+
+fn assert_gitconfig_neutral_with_args(
+    repo: &Path,
+    out: &Path,
+    extra: &[&str],
+    gitconfig: &[(&str, &str)],
+) {
+    let plain = capture_mine(repo, out, extra, &[]);
+    if out.exists() {
+        fs::remove_dir_all(out).unwrap();
+    }
+    let hostile = capture_mine(repo, out, extra, gitconfig);
+    assert_eq!(
+        plain, hostile,
+        "gitconfig {gitconfig:?} changed the collection result"
+    );
+}
+
+fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"], "2026-01-01T00:00:00Z");
+    git(
+        dir,
+        &["config", "user.email", "dev@example.com"],
+        "2026-01-01T00:00:00Z",
+    );
+    git(dir, &["config", "user.name", "Dev"], "2026-01-01T00:00:00Z");
+}
+
 fn run_mine(repo: &Path, out: &Path, extra: &[&str]) -> std::process::Output {
     let mut args = vec![
         "mine",
@@ -1142,6 +1225,401 @@ fn post_tool_use_hook_payload_memory_is_bounded() {
     assert!(
         max_rss_kb < 16 * 1024,
         "hook retained too much payload: max RSS {max_rss_kb} KiB"
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+fn build_algorithm_sensitive_repo(dir: &Path) {
+    init_repo(dir);
+    let old = [
+        "b1", "b2", "b0", "b1", "b0", "a1", "a1", "b1", "a1", "b0", "b1", "b1",
+    ]
+    .join("\n")
+        + "\n";
+    let new = [
+        "b1", "b2", "b0", "b1", "b0", "a1", "a1", "b0", "b1", "b1", "b0", "b1", "b1",
+    ]
+    .join("\n")
+        + "\n";
+    for file in ["x1", "x2", "x3"] {
+        write(dir, file, &old);
+    }
+    commit_all(dir, "chore: initial import", "2026-01-01T00:00:00Z");
+    for (file, day) in [
+        ("x1", "2026-01-02T00:00:00Z"),
+        ("x2", "2026-01-03T00:00:00Z"),
+        ("x3", "2026-01-04T00:00:00Z"),
+    ] {
+        write(dir, file, &new);
+        commit_all(dir, "fix: rebalance repeated records", day);
+    }
+}
+
+fn build_rename_pair_repo(dir: &Path) {
+    init_repo(dir);
+    for n in 1..=3 {
+        write(dir, &format!("a{n}"), "same\nmore\n");
+        write(dir, &format!("b{n}"), "same\nmore\n");
+    }
+    commit_all(dir, "chore: initial import", "2026-01-01T00:00:00Z");
+    for (n, day) in [
+        (1, "2026-01-02T00:00:00Z"),
+        (2, "2026-01-03T00:00:00Z"),
+        (3, "2026-01-04T00:00:00Z"),
+    ] {
+        for stem in ["a", "b"] {
+            git(
+                dir,
+                &["mv", &format!("{stem}{n}"), &format!("{stem}{n}-r")],
+                day,
+            );
+            write(dir, &format!("{stem}{n}-r"), "same\nmore\nchange\n");
+        }
+        commit_all(dir, "fix: rename pair and extend", day);
+    }
+}
+
+fn build_indent_sensitive_repo(dir: &Path) {
+    init_repo(dir);
+    let old = [
+        "do();",
+        "  }",
+        "if (x) {",
+        "x++;",
+        "    }",
+        "    } else {",
+        "    x++;",
+        "    }",
+        "while (y) {",
+        "if (x) {",
+        "  do();",
+        "    while (y) {",
+        "  }",
+    ]
+    .join("\n")
+        + "\n";
+    let new = [
+        "do();",
+        "  }",
+        "if (x) {",
+        "x++;",
+        "    }",
+        "if (x) {",
+        "x++;",
+        "    }",
+        "    } else {",
+        "    x++;",
+        "    }",
+        "while (y) {",
+        "if (x) {",
+        "  do();",
+        "    while (y) {",
+        "  }",
+    ]
+    .join("\n")
+        + "\n";
+    for file in ["x1.rs", "x2.rs", "x3.rs"] {
+        write(dir, file, &old);
+    }
+    commit_all(dir, "chore: initial import", "2026-01-01T00:00:00Z");
+    for (file, day) in [
+        ("x1.rs", "2026-01-02T00:00:00Z"),
+        ("x2.rs", "2026-01-03T00:00:00Z"),
+        ("x3.rs", "2026-01-04T00:00:00Z"),
+    ] {
+        write(dir, file, &new);
+        commit_all(dir, "fix: duplicate increment guard", day);
+    }
+}
+
+#[test]
+fn gitconfig_indent_heuristic_does_not_change_ast_collection() {
+    let base = temp_dir("gitconfig-indent");
+    let repo = base.join("repo");
+    build_indent_sensitive_repo(&repo);
+
+    assert_gitconfig_neutral_with_args(
+        &repo,
+        &base.join("out"),
+        &["--diff-mode", "ast"],
+        &[("diff.indentHeuristic", "false")],
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn gitconfig_noprefix_does_not_change_prefixed_paths() {
+    let base = temp_dir("gitconfig-noprefix");
+    let repo = base.join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join("a")).unwrap();
+    for file in ["a/x1", "a/x2", "a/x3"] {
+        write(&repo, file, "one\n");
+    }
+    commit_all(&repo, "chore: initial import", "2026-01-01T00:00:00Z");
+    for (file, day) in [
+        ("a/x1", "2026-01-02T00:00:00Z"),
+        ("a/x2", "2026-01-03T00:00:00Z"),
+        ("a/x3", "2026-01-04T00:00:00Z"),
+    ] {
+        write(&repo, file, "one\ntwo\n");
+        commit_all(&repo, "fix: extend prefixed config", day);
+    }
+
+    assert_gitconfig_neutral(&repo, &base.join("out"), &[("diff.noprefix", "true")]);
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn gitconfig_rename_detection_does_not_change_collection() {
+    let base = temp_dir("gitconfig-renames");
+    let repo = base.join("repo");
+    build_rename_pair_repo(&repo);
+
+    assert_gitconfig_neutral(
+        &repo,
+        &base.join("renames-off"),
+        &[("diff.renames", "false")],
+    );
+    assert_gitconfig_neutral(
+        &repo,
+        &base.join("rename-limit"),
+        &[("diff.renameLimit", "1")],
+    );
+
+    let copy_repo = base.join("copy-repo");
+    init_repo(&copy_repo);
+    write(&copy_repo, "a", "same\nmore\n");
+    commit_all(&copy_repo, "chore: initial import", "2026-01-01T00:00:00Z");
+    write(&copy_repo, "a", "same\nmore\nsrcchange\n");
+    write(&copy_repo, "b", "same\nmore\n");
+    commit_all(
+        &copy_repo,
+        "fix: copy baseline data",
+        "2026-01-02T00:00:00Z",
+    );
+    assert_gitconfig_neutral_with_args(
+        &copy_repo,
+        &base.join("copies"),
+        &["--support", "1"],
+        &[("diff.renames", "copies")],
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn gitconfig_diff_algorithm_does_not_change_collection() {
+    let base = temp_dir("gitconfig-algorithm");
+    let repo = base.join("repo");
+    build_algorithm_sensitive_repo(&repo);
+
+    assert_gitconfig_neutral(&repo, &base.join("out"), &[("diff.algorithm", "histogram")]);
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn gitconfig_root_relative_and_order_settings_do_not_change_collection() {
+    let base = temp_dir("gitconfig-shape");
+
+    let root_repo = base.join("root-repo");
+    init_repo(&root_repo);
+    write(&root_repo, "f", "rootfix\n");
+    commit_all(&root_repo, "fix: root change", "2026-01-01T00:00:00Z");
+    assert_gitconfig_neutral(
+        &root_repo,
+        &base.join("root-out"),
+        &[("log.showRoot", "false")],
+    );
+
+    let relative_repo = base.join("relative-repo");
+    init_repo(&relative_repo);
+    fs::create_dir_all(relative_repo.join("sub")).unwrap();
+    write(&relative_repo, "root.txt", "base\n");
+    write(&relative_repo, "sub/anchor", "keep\n");
+    commit_all(
+        &relative_repo,
+        "chore: initial import",
+        "2026-01-01T00:00:00Z",
+    );
+    write(&relative_repo, "root.txt", "base\nchange\n");
+    commit_all(
+        &relative_repo,
+        "fix: root only change",
+        "2026-01-02T00:00:00Z",
+    );
+    assert_gitconfig_neutral(
+        &relative_repo.join("sub"),
+        &base.join("relative-out"),
+        &[("diff.relative", "true")],
+    );
+
+    let order_repo = base.join("order-repo");
+    init_repo(&order_repo);
+    write(&order_repo, "f", "a\n");
+    commit_all(&order_repo, "chore: initial import", "2026-01-01T00:00:00Z");
+    write(&order_repo, "f", "a\nb\n");
+    commit_all(&order_repo, "fix: append line", "2026-01-02T00:00:00Z");
+    let missing_orderfile = base.join("no-such-orderfile");
+    assert_gitconfig_neutral(
+        &order_repo,
+        &base.join("order-out"),
+        &[("diff.orderFile", missing_orderfile.to_str().unwrap())],
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+fn build_submodule_repo(base: &Path) -> PathBuf {
+    let subsrc = base.join("subsrc");
+    init_repo(&subsrc);
+    write(&subsrc, "f", "one\n");
+    commit_all(&subsrc, "chore: submodule initial", "2026-01-01T00:00:00Z");
+
+    let repo = base.join("super");
+    init_repo(&repo);
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            subsrc.to_str().unwrap(),
+            "deps/sub",
+        ],
+        "2026-01-01T00:00:00Z",
+    );
+    commit_all(&repo, "chore: add submodule", "2026-01-01T00:00:00Z");
+
+    write(&subsrc, "f", "one\ntwo\n");
+    commit_all(&subsrc, "chore: submodule change", "2026-01-02T00:00:00Z");
+    let checkout = repo.join("deps/sub");
+    git(
+        &checkout,
+        &["fetch", "-q", "origin"],
+        "2026-01-03T00:00:00Z",
+    );
+    git(
+        &checkout,
+        &["checkout", "-q", "origin/main"],
+        "2026-01-03T00:00:00Z",
+    );
+    commit_all(&repo, "fix: bump submodule", "2026-01-03T00:00:00Z");
+    repo
+}
+
+#[test]
+fn gitconfig_fsmonitor_does_not_change_collection() {
+    let base = temp_dir("gitconfig-fsmonitor");
+    let repo = base.join("repo");
+    init_repo(&repo);
+    write(&repo, "f", "a\n");
+    commit_all(&repo, "fix: root change", "2026-01-01T00:00:00Z");
+
+    assert_gitconfig_neutral(
+        &repo,
+        &base.join("out"),
+        &[("core.fsmonitor", "sh -c \"yes x | head -c 1100000 >&2\"")],
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn gitconfig_submodule_modes_do_not_change_collection() {
+    let base = temp_dir("gitconfig-submodule");
+    let repo = build_submodule_repo(&base);
+
+    assert_gitconfig_neutral(
+        &repo,
+        &base.join("submodule-log"),
+        &[("diff.submodule", "log")],
+    );
+    assert_gitconfig_neutral(
+        &repo,
+        &base.join("submodule-diff"),
+        &[("diff.submodule", "diff")],
+    );
+    assert_gitconfig_neutral(
+        &repo,
+        &base.join("ignore-all"),
+        &[("diff.ignoreSubmodules", "all")],
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+fn write_fake_signed_root_commit(repo: &Path) {
+    use std::io::Write;
+
+    write(repo, "f", "signed\n");
+    git(repo, &["add", "f"], "2026-01-01T00:00:00Z");
+    let tree = Command::new("git")
+        .args(["write-tree"])
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let tree = String::from_utf8(tree.stdout).unwrap().trim().to_string();
+    let commit = format!(
+        "tree {tree}\nauthor Dev <dev@example.com> 1797790000 +0000\ncommitter Dev <dev@example.com> 1797790000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abcdef\n -----END PGP SIGNATURE-----\n\nfix: signed root\n"
+    );
+    let mut child = Command::new("git")
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(commit.as_bytes())
+        .unwrap();
+    let object = child.wait_with_output().unwrap();
+    assert!(object.status.success());
+    let hash = String::from_utf8(object.stdout).unwrap().trim().to_string();
+    git(
+        repo,
+        &["update-ref", "refs/heads/main", &hash],
+        "2026-01-01T00:00:00Z",
+    );
+}
+
+#[test]
+fn gitconfig_signature_and_global_attributes_do_not_change_collection() {
+    let base = temp_dir("gitconfig-sig-attrs");
+
+    let signed_repo = base.join("signed-repo");
+    init_repo(&signed_repo);
+    write_fake_signed_root_commit(&signed_repo);
+    assert_gitconfig_neutral(
+        &signed_repo,
+        &base.join("signed-out"),
+        &[("log.showSignature", "true")],
+    );
+
+    let attr_repo = base.join("attr-repo");
+    init_repo(&attr_repo);
+    write(&attr_repo, "f.txt", "a\n");
+    commit_all(&attr_repo, "chore: initial import", "2026-01-01T00:00:00Z");
+    write(&attr_repo, "f.txt", "a\nb\n");
+    commit_all(&attr_repo, "fix: append text", "2026-01-02T00:00:00Z");
+    let attrs = base.join("global-attrs");
+    write(&base, "global-attrs", "*.txt binary\n");
+    assert_gitconfig_neutral(
+        &attr_repo,
+        &base.join("attrs-out"),
+        &[("core.attributesFile", attrs.to_str().unwrap())],
     );
 
     fs::remove_dir_all(&base).ok();
