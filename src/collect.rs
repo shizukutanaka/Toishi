@@ -209,10 +209,24 @@ fn commit_path_diff(repo: &Path, hash: &str, pathspecs: &[&str]) -> Result<Vec<D
     Ok(parse_diff(&out))
 }
 
+fn path_for_sign<'a>(old_path: &'a str, new_path: &'a str, sign: char) -> &'a str {
+    let (primary, fallback) = if sign == '-' {
+        (old_path, new_path)
+    } else {
+        (new_path, old_path)
+    };
+    if primary.is_empty() {
+        fallback
+    } else {
+        primary
+    }
+}
+
 /// Parse unified-diff text into added/removed lines with their file paths.
 pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
-    let mut current_path = String::new();
+    let mut old_path = String::new();
+    let mut new_path = String::new();
     let mut hunk: Option<HunkState> = None;
     for raw in diff.lines() {
         let mut hunk_line = false;
@@ -225,10 +239,11 @@ pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
                 }
                 Some(b'-') if state.old_remaining > 0 => {
                     state.old_remaining -= 1;
-                    if !current_path.is_empty() {
+                    let path = path_for_sign(&old_path, &new_path, '-');
+                    if !path.is_empty() {
                         lines.push(DiffLine {
                             sign: '-',
-                            path: current_path.clone(),
+                            path: path.to_string(),
                             text: raw[1..].to_string(),
                         });
                     }
@@ -236,10 +251,11 @@ pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
                 }
                 Some(b'+') if state.new_remaining > 0 => {
                     state.new_remaining -= 1;
-                    if !current_path.is_empty() {
+                    let path = path_for_sign(&old_path, &new_path, '+');
+                    if !path.is_empty() {
                         lines.push(DiffLine {
                             sign: '+',
-                            path: current_path.clone(),
+                            path: path.to_string(),
                             text: raw[1..].to_string(),
                         });
                     }
@@ -261,26 +277,34 @@ pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
             hunk = Some(state);
             continue;
         }
-        if let Some(rest) = raw.strip_prefix("+++ ") {
-            current_path = strip_diff_prefix(rest);
+        if raw.starts_with("diff --git ") {
+            old_path.clear();
+            new_path.clear();
             continue;
         }
-        if raw.starts_with("--- ") || raw.starts_with("diff --git ") {
+        if let Some(rest) = raw.strip_prefix("--- ") {
+            old_path = parse_diff_path(rest);
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("+++ ") {
+            new_path = parse_diff_path(rest);
             continue;
         }
         if let Some(text) = raw.strip_prefix('+') {
-            if !current_path.is_empty() {
+            let path = path_for_sign(&old_path, &new_path, '+');
+            if !path.is_empty() {
                 lines.push(DiffLine {
                     sign: '+',
-                    path: current_path.clone(),
+                    path: path.to_string(),
                     text: text.to_string(),
                 });
             }
         } else if let Some(text) = raw.strip_prefix('-') {
-            if !current_path.is_empty() {
+            let path = path_for_sign(&old_path, &new_path, '-');
+            if !path.is_empty() {
                 lines.push(DiffLine {
                     sign: '-',
-                    path: current_path.clone(),
+                    path: path.to_string(),
                     text: text.to_string(),
                 });
             }
@@ -325,20 +349,84 @@ fn parse_hunk_range(range: &str, sign: char) -> Option<usize> {
     Some(count)
 }
 
-/// Strip the `a/` or `b/` prefix git puts on diff paths. `/dev/null` maps to
-/// the empty string (the line is then dropped: a pure creation/deletion has
-/// no counterpart path we can attribute patterns to reliably).
-fn strip_diff_prefix(p: &str) -> String {
-    let p = p.trim();
+/// Decode git's C-style quoted path representation. Returns `None` when the
+/// input is not exactly one well-formed quoted string; callers then retain
+/// the undecoded text rather than inventing a different path.
+fn unquote_git_path(path: &str) -> Option<String> {
+    if path.len() < 2 || !path.starts_with('"') || !path.ends_with('"') {
+        return None;
+    }
+    let bytes = &path.as_bytes()[1..path.len() - 1];
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let escaped = *bytes.get(i)?;
+        let decoded = match escaped {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            b'\\' => b'\\',
+            b'"' => b'"',
+            b'0'..=b'7' => {
+                let mut value = (escaped - b'0') as u16;
+                let mut digits = 1;
+                while digits < 3 {
+                    let Some(&digit @ b'0'..=b'7') = bytes.get(i + 1) else {
+                        break;
+                    };
+                    value = value * 8 + (digit - b'0') as u16;
+                    i += 1;
+                    digits += 1;
+                }
+                if value > u8::MAX as u16 {
+                    return None;
+                }
+                value as u8
+            }
+            _ => return None,
+        };
+        out.push(decoded);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Decode one `---`/`+++` path and strip the `a/` or `b/` prefix git puts on
+/// it. `/dev/null` maps to the empty string; the caller uses the opposite
+/// side's real path when only one side exists (file creation or deletion).
+fn parse_diff_path(p: &str) -> String {
+    // When a header path contains a space, git terminates it with one tab
+    // (after the closing quote when the path is quoted). That tab is a
+    // delimiter, not part of the path; trailing spaces before it are
+    // significant and must not be trimmed away.
+    let p = p.strip_suffix('\t').unwrap_or(p);
     if p == "/dev/null" {
         return String::new();
     }
-    if let Some(rest) = p.strip_prefix("b/") {
-        rest.to_string()
-    } else if let Some(rest) = p.strip_prefix("a/") {
-        rest.to_string()
+    let decoded = if p.starts_with('"') {
+        unquote_git_path(p).unwrap_or_else(|| p.to_string())
     } else {
         p.to_string()
+    };
+    if decoded == "/dev/null" {
+        return String::new();
+    }
+    if let Some(rest) = decoded.strip_prefix("b/") {
+        rest.to_string()
+    } else if let Some(rest) = decoded.strip_prefix("a/") {
+        rest.to_string()
+    } else {
+        decoded
     }
 }
 
@@ -523,6 +611,88 @@ diff --git a/new.txt b/new.txt
         let lines = parse_diff(diff);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].path, "new.txt");
+    }
+
+    #[test]
+    fn parse_diff_deleted_file_uses_old_path() {
+        let diff = "\
+diff --git a/old.cfg b/old.cfg
+deleted file mode 100644
+--- a/old.cfg
++++ /dev/null
+@@ -1,2 +0,0 @@
+-legacy_mode = true
+-fallback = on
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.sign == '-'));
+        assert!(lines.iter().all(|line| line.path == "old.cfg"));
+        assert_eq!(lines[0].text, "legacy_mode = true");
+        assert_eq!(lines[1].text, "fallback = on");
+    }
+
+    #[test]
+    fn parse_diff_decodes_git_quoted_paths() {
+        let diff = "\
+diff --git \"a/tab\\tname.txt\" \"b/tab\\tname.txt\"
+--- \"a/tab\\tname.txt\"
++++ \"b/tab\\tname.txt\"
+@@ -1 +1 @@
+-old
++new
+diff --git \"a/sp ace\\tname.txt\" \"b/sp ace\\tname.txt\"
+--- \"a/sp ace\\tname.txt\"\t
++++ \"b/sp ace\\tname.txt\"\t
+@@ -1 +1 @@
+-old
++new
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines[..2].iter().all(|line| line.path == "tab\tname.txt"),
+            "lines: {lines:?}"
+        );
+        assert!(
+            lines[2..]
+                .iter()
+                .all(|line| line.path == "sp ace\tname.txt"),
+            "lines: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn parse_diff_decodes_octal_utf8_paths() {
+        let diff = "\
+diff --git \"a/uni\\303\\244.txt\" \"b/uni\\303\\244.txt\"
+--- \"a/uni\\303\\244.txt\"
++++ \"b/uni\\303\\244.txt\"
+@@ -1 +1 @@
+-old
++new
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines.iter().all(|line| line.path == "uniä.txt"),
+            "lines: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn parse_diff_preserves_trailing_space_in_unquoted_path() {
+        let diff = "\
+diff --git a/trail.txt  b/trail.txt\x20
+--- a/trail.txt \t
++++ b/trail.txt \t
+@@ -1 +1 @@
+-old
++new
+";
+        let lines = parse_diff(diff);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.path == "trail.txt "));
     }
 
     #[test]
