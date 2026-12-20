@@ -52,7 +52,7 @@ existed but the security gate rejected all of them.
 
 | Module | Key public identifiers | Role |
 |---|---|---|
-| `collect` | `collect`, `collect_manifest_commits`, `collect_source`, `check_repository`, `parse_diff` | Runs the system `git` with pinned env (`GIT_CONFIG_NOSYSTEM=1`, `LC_ALL=C`, `GIT_ALLOW_PROTOCOL=""`, `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`) and 4 `-c` pins (`CONFIG_PINS`); metadata is one `%H`/`%ct`/`%s` record per line, with `0x1F` delimiting only the fixed fields and the subject trailing so subject control characters cannot reshape records; manifest scanning enumerates `%H`/`%ct` records then fetches each commit's path-restricted diff; other diffs via `git show -U0`; lossy UTF-8 decoding |
+| `collect` | `collect`, `collect_manifest_commits`, `collect_source`, `check_repository`, `parse_diff` | Runs the system `git` with pinned env (`GIT_CONFIG_NOSYSTEM=1`, `LC_ALL=C`, `GIT_ALLOW_PROTOCOL=""`, `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`) and 17 `-c` pins (`CONFIG_PINS`) covering quoting, encoding, rename detection, diff algorithm/ordering, submodule, root-commit, signature, prefix, attributes, and fsmonitor behavior; metadata is one `%H`/`%ct`/`%s` record per line, with `0x1F` delimiting only the fixed fields and the subject trailing so subject control characters cannot reshape records; manifest scanning enumerates `%H`/`%ct` records then fetches each commit's path-restricted diff; other diffs via `git show -U0`; lossy UTF-8 decoding |
 | `classify` | `classify`, `strip_prefix`, `Category::{Fix, Feat, Other}`, `Category::is_mineable` | Conventional-Commits prefix first, then keyword fallback (EN fix 8 / feat 6 words; JA fix 6 / feat 5 words); fix keywords win over feat |
 | `sanitize` | `sanitize_subject`, `sanitize_line`, `redact_secrets`, `is_secret_token`, `shannon_entropy`, `preprocess`, `strip_controls`, `blocklist_hit` | Security gate: full-width→half-width folding, zero-width/bidi removal, email/@mention stripping, secret redaction to `⟨R⟩`, instruction-override blocklist (EN 12 phrases, JA 6 phrases) |
 | `normalize` | `normalize_line`, `fingerprint`, `fnv1a_64`, `STRING_PLACEHOLDER` (`⟨S⟩`), `NUMBER_PLACEHOLDER` (`⟨N⟩`) | String/numeric literals → placeholders, whitespace collapse; FNV-1a 64-bit fingerprint of `sign + text` |
@@ -130,8 +130,8 @@ All values measured from the source (file → identifier).
 ## 4. How to verify this map
 
 - **Test suite**: `cargo test --offline` — current measurement: lib unit
-  tests 103 passed, integration tests 21 passed, bin/doc tests 0
-  (124 total, 0 failed). Includes the determinism check (byte-identical
+  tests 103 passed, integration tests 29 passed, bin/doc tests 0
+  (132 total, 0 failed). Includes the determinism check (byte-identical
   output across two runs on a fixture repo) in `tests/integration.rs`.
 - **CLI surface**: compare §1.1/§1.2 against the `USAGE` const in
   `src/main.rs` and `parse_options()`.
