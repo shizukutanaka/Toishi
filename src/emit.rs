@@ -253,6 +253,130 @@ fn representative_lines(patterns: &[&CommitPattern], limit: usize) -> Vec<String
         .collect()
 }
 
+fn yaml_plain_safe(text: &str) -> bool {
+    if text.is_empty()
+        || text.starts_with(char::is_whitespace)
+        || text.ends_with(char::is_whitespace)
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        || text.contains(": ")
+        || text.contains(":\t")
+        || text.contains(" #")
+        || text.contains("\t#")
+        || text.ends_with(':')
+    {
+        return false;
+    }
+    let first = text.chars().next().unwrap();
+    !matches!(
+        first,
+        '!' | '&'
+            | '*'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ','
+            | '#'
+            | '|'
+            | '>'
+            | '@'
+            | '%'
+            | '"'
+            | '\''
+            | '`'
+            | '-'
+            | '?'
+            | ':'
+    )
+}
+
+fn yaml_double_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {
+                let value = c as u32;
+                if value <= 0xff {
+                    out.push_str(&format!("\\x{value:02x}"));
+                } else if value <= 0xffff {
+                    out.push_str(&format!("\\u{value:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{value:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[doc(hidden)]
+pub fn yaml_scalar(text: &str) -> String {
+    if yaml_plain_safe(text) {
+        text.to_string()
+    } else {
+        yaml_double_quote(text)
+    }
+}
+
+fn parse_hex(chars: &mut std::str::Chars<'_>, len: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..len {
+        value = value.checked_mul(16)? + chars.next()?.to_digit(16)?;
+    }
+    Some(value)
+}
+
+#[doc(hidden)]
+pub fn parse_yaml_scalar_literal(literal: &str) -> Option<String> {
+    if !literal.starts_with('"') {
+        return yaml_plain_safe(literal).then(|| literal.to_string());
+    }
+    let mut chars = literal.chars();
+    chars.next();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => {
+                return if chars.next().is_none() {
+                    Some(out)
+                } else {
+                    None
+                };
+            }
+            '\\' => {
+                let escaped = match chars.next()? {
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'x' => char::from_u32(parse_hex(&mut chars, 2)?)?,
+                    'u' => char::from_u32(parse_hex(&mut chars, 4)?)?,
+                    'U' => char::from_u32(parse_hex(&mut chars, 8)?)?,
+                    _ => return None,
+                };
+                out.push(escaped);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
 /// Truncate a string to at most `max` characters, on a char boundary.
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -476,7 +600,9 @@ fn gate_check(
 fn render_skill(name: &str, draft: &Draft) -> String {
     format!(
         "---\nname: {}\ndescription: {}\n---\n\n{}",
-        name, draft.description, draft.body
+        name,
+        yaml_scalar(&draft.description),
+        draft.body
     )
 }
 
@@ -1582,11 +1708,54 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("description:"))
             .unwrap();
-        assert!(desc_line.chars().count() <= "description: ".len() + MAX_DESCRIPTION_LEN);
+        let literal = desc_line.strip_prefix("description: ").unwrap();
+        let decoded = parse_yaml_scalar_literal(literal).unwrap();
+        assert!(decoded.chars().count() <= MAX_DESCRIPTION_LEN);
+        assert_eq!(literal, yaml_scalar(&decoded));
         assert!(desc_line.contains("Fixes"));
         // last_verified is the newest commit's date, not today.
         assert_eq!(skill.last_verified, "2023-11-17");
         assert!((skill.confidence - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn yaml_scalar_round_trips_escapes() {
+        for text in [
+            "plain safe value",
+            "quote \" and backslash \\",
+            "tab\tand unicode separator\u{2028}",
+        ] {
+            let literal = yaml_scalar(text);
+            assert_eq!(parse_yaml_scalar_literal(&literal).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn yaml_sensitive_description_is_quoted_in_frontmatter() {
+        for phrase in [
+            "Fixes handle error: missing file.",
+            "Fixes handle # errors.",
+        ] {
+            let draft = Draft {
+                base_name: "demo-skill".to_string(),
+                description: phrase.to_string(),
+                body: "body\n".to_string(),
+                support: 3,
+                last_verified: "2026-01-01".to_string(),
+                last_ts: 1,
+                paths: BTreeSet::new(),
+                category: Category::Fix,
+            };
+            let content = render_skill("demo-skill", &draft);
+            let line = content
+                .lines()
+                .find(|line| line.starts_with("description: "))
+                .unwrap();
+            assert!(
+                line.starts_with("description: \""),
+                "YAML-sensitive scalar was not quoted: {line}"
+            );
+        }
     }
 
     #[test]

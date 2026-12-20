@@ -103,7 +103,21 @@ pub fn clean_llm_description(raw: &str) -> Result<String, String> {
     }
 }
 
-type PipeReader = (Receiver<std::io::Result<()>>, Arc<Mutex<Vec<u8>>>);
+struct PipeBuffer {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+struct PipeReader {
+    finished: Receiver<std::io::Result<()>>,
+    output: Arc<Mutex<PipeBuffer>>,
+}
+
+struct PipeOutput {
+    bytes: Vec<u8>,
+    exceeded: bool,
+    eof: bool,
+}
 
 /// Drain a child pipe on a detached thread into a bounded shared buffer,
 /// discarding output past the cap so a chatty child cannot deadlock on a full
@@ -111,16 +125,19 @@ type PipeReader = (Receiver<std::io::Result<()>>, Arc<Mutex<Vec<u8>>>);
 /// because a grandchild inherited the pipe.
 fn spawn_pipe_reader(mut reader: impl Read + Send + 'static) -> PipeReader {
     let (sender, finished) = std::sync::mpsc::channel();
-    let output = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::new(Mutex::new(PipeBuffer {
+        bytes: Vec::new(),
+        exceeded: false,
+    }));
     let thread_output = Arc::clone(&output);
     drop(std::thread::spawn(move || {
         let result = read_capped_into(&mut reader, &thread_output);
         let _ = sender.send(result);
     }));
-    (finished, output)
+    PipeReader { finished, output }
 }
 
-fn read_capped_into(reader: &mut impl Read, output: &Mutex<Vec<u8>>) -> std::io::Result<()> {
+fn read_capped_into(reader: &mut impl Read, output: &Mutex<PipeBuffer>) -> std::io::Result<()> {
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk)?;
@@ -128,18 +145,22 @@ fn read_capped_into(reader: &mut impl Read, output: &Mutex<Vec<u8>>) -> std::io:
             return Ok(());
         }
         let mut output = output.lock().unwrap();
-        let room = MAX_LLM_OUTPUT_BYTES.saturating_sub(output.len());
-        output.extend_from_slice(&chunk[..n.min(room)]);
+        let room = MAX_LLM_OUTPUT_BYTES.saturating_sub(output.bytes.len());
+        let kept = n.min(room);
+        output.bytes.extend_from_slice(&chunk[..kept]);
+        output.exceeded |= kept < n;
     }
 }
 
 fn pipe_finish(
     finished: &Receiver<std::io::Result<()>>,
     is_finished: &mut bool,
+    reached_eof: &mut bool,
 ) -> Option<std::io::Error> {
     match finished.try_recv() {
         Ok(Ok(())) => {
             *is_finished = true;
+            *reached_eof = true;
             None
         }
         Ok(Err(e)) => {
@@ -154,35 +175,47 @@ fn pipe_finish(
     }
 }
 
-fn captured_output(output: &Mutex<Vec<u8>>) -> Vec<u8> {
-    output.lock().unwrap().clone()
+fn captured_output(output: &Mutex<PipeBuffer>, eof: bool) -> PipeOutput {
+    let output = output.lock().unwrap();
+    PipeOutput {
+        bytes: output.bytes.clone(),
+        exceeded: output.exceeded,
+        eof,
+    }
 }
 
 /// Collect both child pipes after the direct child exits, waiting at most
 /// `grace` for EOF. Output already received is retained even when a
-/// grandchild keeps a pipe open past the grace period.
+/// grandchild keeps a pipe open past the grace period, together with whether
+/// that output is known to be complete.
 fn collect_pipe_outputs(
     stdout_reader: Option<PipeReader>,
     stderr_reader: Option<PipeReader>,
     grace: Duration,
-) -> (std::io::Result<Vec<u8>>, std::io::Result<Vec<u8>>) {
+) -> (std::io::Result<PipeOutput>, std::io::Result<PipeOutput>) {
     let mut stdout_finished = stdout_reader.is_none();
     let mut stderr_finished = stderr_reader.is_none();
+    let mut stdout_eof = stdout_reader.is_none();
+    let mut stderr_eof = stderr_reader.is_none();
     let mut stdout_error = None;
     let mut stderr_error = None;
     let deadline = Instant::now() + grace;
 
     loop {
-        if let Some((finished, _)) = &stdout_reader {
+        if let Some(reader) = &stdout_reader {
             if !stdout_finished {
-                if let Some(e) = pipe_finish(finished, &mut stdout_finished) {
+                if let Some(e) =
+                    pipe_finish(&reader.finished, &mut stdout_finished, &mut stdout_eof)
+                {
                     stdout_error = Some(e);
                 }
             }
         }
-        if let Some((finished, _)) = &stderr_reader {
+        if let Some(reader) = &stderr_reader {
             if !stderr_finished {
-                if let Some(e) = pipe_finish(finished, &mut stderr_finished) {
+                if let Some(e) =
+                    pipe_finish(&reader.finished, &mut stderr_finished, &mut stderr_eof)
+                {
                     stderr_error = Some(e);
                 }
             }
@@ -196,15 +229,33 @@ fn collect_pipe_outputs(
 
     let stdout = match (stdout_error, &stdout_reader) {
         (Some(e), _) => Err(e),
-        (None, Some((_, output))) => Ok(captured_output(output)),
-        (None, None) => Ok(Vec::new()),
+        (None, Some(reader)) => Ok(captured_output(&reader.output, stdout_eof)),
+        (None, None) => Ok(PipeOutput {
+            bytes: Vec::new(),
+            exceeded: false,
+            eof: true,
+        }),
     };
     let stderr = match (stderr_error, &stderr_reader) {
         (Some(e), _) => Err(e),
-        (None, Some((_, output))) => Ok(captured_output(output)),
-        (None, None) => Ok(Vec::new()),
+        (None, Some(reader)) => Ok(captured_output(&reader.output, stderr_eof)),
+        (None, None) => Ok(PipeOutput {
+            bytes: Vec::new(),
+            exceeded: false,
+            eof: true,
+        }),
     };
     (stdout, stderr)
+}
+
+/// Whether the bytes captured so far contain a newline-terminated first
+/// description line. `clean_llm_description` ignores later lines, so once
+/// that line is complete an open pipe held by a grandchild cannot append to it.
+fn has_complete_description_line(raw: &str) -> bool {
+    raw.split_inclusive('\n')
+        .filter(|part| part.ends_with('\n'))
+        .map(|line| line.trim())
+        .any(|line| !line.is_empty() && !line.starts_with("```"))
 }
 
 /// Invoke the user-supplied local command with `prompt` on stdin and return
@@ -281,18 +332,27 @@ fn run_local_llm_with_timeout(
     let stdout = stdout.map_err(|e| format!("failed reading local LLM stdout: {e}"))?;
     let stderr = stderr.map_err(|e| format!("failed reading local LLM stderr: {e}"))?;
 
-    if let Some(writer) = writer {
-        let _ = writer.join();
+    // Joining the writer can block forever when a grandchild inherited stdin
+    // and keeps the read end open without reading. The write result is
+    // intentionally unused (a command may legitimately stop reading early), so
+    // detach the thread just as the timeout path does.
+    drop(writer);
+
+    let stdout_text = String::from_utf8_lossy(&stdout.bytes);
+    if stdout.exceeded && !has_complete_description_line(&stdout_text) {
+        return Err(format!(
+            "local LLM stdout exceeded the {MAX_LLM_OUTPUT_BYTES} byte limit; refusing to use truncated output"
+        ));
     }
 
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        let trimmed = stderr.trim();
+        let stderr_text = String::from_utf8_lossy(&stderr.bytes);
+        let trimmed = stderr_text.trim();
         let (excerpt, truncated) =
             crate::truncate_utf8_at_byte_limit(trimmed, STDERR_EXCERPT_BYTES);
         return Err(format!(
             "local LLM command exited with {status}: {excerpt}{}",
-            if truncated {
+            if truncated || stderr.exceeded {
                 "… [stderr truncated]"
             } else {
                 ""
@@ -300,15 +360,20 @@ fn run_local_llm_with_timeout(
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&stdout);
-    clean_llm_description(&stdout)
+    if !stdout.eof && !has_complete_description_line(&stdout_text) {
+        return Err(
+            "local LLM stdout pipe did not close before the direct command exited, and the first description line is incomplete; refusing to use partial output"
+                .to_string(),
+        );
+    }
+    clean_llm_description(&stdout_text)
 }
 
 /// Extract the `description:` line from a rendered `SKILL.md`.
-fn extract_description(content: &str) -> Option<&str> {
+fn extract_description(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("description: ") {
-            return Some(rest);
+            return crate::emit::parse_yaml_scalar_literal(rest).or_else(|| Some(rest.to_string()));
         }
         if line == "---" && content.starts_with("---\n") {
             continue;
@@ -330,7 +395,10 @@ pub fn apply_refined_description(content: &str, refined: &str) -> Option<String>
     let mut replaced = false;
     for line in frontmatter.lines() {
         if line.starts_with("description: ") {
-            new_fm.push(format!("description: {refined}"));
+            new_fm.push(format!(
+                "description: {}",
+                crate::emit::yaml_scalar(refined)
+            ));
             new_fm.push(format!("description_source: {LOCAL_LLM_SOURCE}"));
             replaced = true;
         } else if line.starts_with("description_source: ") {
@@ -350,9 +418,7 @@ pub fn apply_refined_description(content: &str, refined: &str) -> Option<String>
 pub fn refine_skills(skills: &mut [SkillFile], cmd: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     for skill in skills.iter_mut() {
-        let baseline = extract_description(&skill.content)
-            .unwrap_or("")
-            .to_string();
+        let baseline = extract_description(&skill.content).unwrap_or_default();
         let prompt = build_prompt(skill, &baseline);
         match run_local_llm(cmd, &prompt) {
             Ok(refined) => {
@@ -453,12 +519,89 @@ mod tests {
     }
 
     #[test]
-    fn drains_oversized_stdout_without_deadlock() {
-        // ~2 MiB on stdout with a successful exit: kept prefix must still flow
-        // through the gate and yield a description instead of deadlocking.
-        let out = run_local_llm("head -c 2000000 /dev/zero | tr '\\0' 'y'", "prompt").unwrap();
-        assert_eq!(out.chars().count(), MAX_DESCRIPTION_LEN);
-        assert!(out.ends_with('…'));
+    fn drains_oversized_stdout_without_deadlock_then_rejects_it() {
+        // ~2 MiB on stdout with a successful exit must still be drained so the
+        // child cannot deadlock, but the truncated prefix is not a valid
+        // description and must not be used.
+        let err = run_local_llm("head -c 2000000 /dev/zero | tr '\\0' 'y'", "prompt").unwrap_err();
+        assert!(
+            err.contains("stdout exceeded the 1048576 byte limit"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("refusing to use truncated output"),
+            "missing truncation explicitness: {err}"
+        );
+    }
+
+    #[test]
+    fn oversized_output_after_a_complete_first_line_does_not_deadlock_or_fail() {
+        let out = run_local_llm(
+            "printf 'Uses complete output.\\n'; head -c 2000000 /dev/zero | tr '\\0' 'y'",
+            "prompt",
+        )
+        .unwrap();
+        assert_eq!(out, "Uses complete output.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_does_not_accept_a_partial_final_line_from_open_pipe() {
+        // The shell writes a partial description without a newline and exits,
+        // while a grandchild keeps stdout open. Without EOF there is no way to
+        // know whether more bytes of that line would have followed.
+        let err = run_local_llm_with_timeout(
+            "sleep 2 & printf 'Partial description without terminator'",
+            "prompt",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("stdout pipe did not close"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_does_not_block_on_stdin_holding_grandchild() {
+        use std::sync::mpsc::channel;
+
+        // fd 3 is an explicit duplicate of stdin, so the background sleep keeps
+        // the pipe read end open without reading it. The direct command exits
+        // successfully with a complete description, but a large prompt cannot
+        // finish writing through the still-open pipe.
+        let cmd = "sh -c 'sleep 5 <&3 3<&0 & printf \"Uses complete output.\\n\"' 3<&0";
+        let prompt = "x".repeat(256 * 1024);
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(run_local_llm_with_timeout(
+                cmd,
+                &prompt,
+                Duration::from_secs(5),
+            ));
+        });
+        let out = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("local LLM call blocked on the stdin writer thread")
+            .unwrap();
+        assert_eq!(out, "Uses complete output.");
+    }
+
+    #[test]
+    fn stderr_cap_is_marked_even_when_trimmed_excerpt_is_short() {
+        // One hundred visible bytes followed by more than a megabyte of spaces:
+        // trimming makes the retained excerpt short, but bytes were still
+        // discarded at the stream cap and the diagnostic must say so.
+        let err = run_local_llm(
+            "printf '%0100d' 0 | tr '0' 'e' >&2; head -c 2000000 /dev/zero | tr '\\0' ' ' >&2; exit 3",
+            "prompt",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("[stderr truncated]"),
+            "missing stream-cap truncation marker: {err}"
+        );
     }
 
     #[test]
@@ -514,6 +657,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "Uses local wording within the wait limit.");
+    }
+
+    #[test]
+    fn yaml_sensitive_refined_description_is_quoted() {
+        let orig = "---\nname: demo\ndescription: Old desc\n---\n\n# Demo\n";
+        let updated =
+            apply_refined_description(orig, "Handles error: missing files carefully.").unwrap();
+        assert!(
+            updated.contains("description: \"Handles error: missing files carefully.\""),
+            "{updated}"
+        );
     }
 
     #[test]
