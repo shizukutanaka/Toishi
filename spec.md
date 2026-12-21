@@ -29,9 +29,31 @@ History is read by invoking the system `git` binary as a subprocess
 Because porcelain/plumbing output varies with the user's gitconfig,
 locale, and platform, every invocation pins its environment:
 
-- environment: `GIT_CONFIG_NOSYSTEM=1`, `LC_ALL=C`
-- flags: `-c core.quotePath=false -c diff.mnemonicPrefix=false
-  -c core.autocrlf=false -c i18n.logOutputEncoding=UTF-8`
+- environment: `GIT_CONFIG_NOSYSTEM=1`, `GIT_ALLOW_PROTOCOL=""`,
+  `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C`,
+  `GIT_PAGER=cat`, `PAGER=cat`
+- flags:
+  - `-c core.quotePath=false`
+  - `-c core.autocrlf=false`
+  - `-c core.attributesFile=/dev/null`
+  - `-c core.fsmonitor=false`
+  - `-c diff.algorithm=myers`
+  - `-c diff.indentHeuristic=true`
+  - `-c diff.renames=true`
+  - `-c diff.renameLimit=1000`
+  - `-c diff.orderFile=/dev/null`
+  - `-c diff.relative=false`
+  - `-c diff.submodule=short`
+  - `-c diff.ignoreSubmodules=none`
+  - `-c diff.mnemonicPrefix=false`
+  - `-c diff.noprefix=false`
+  - `-c log.showRoot=true`
+  - `-c log.showSignature=false`
+  - `-c i18n.logOutputEncoding=UTF-8`
+
+Together, the flags pin path quoting, output encoding, rename detection,
+diff algorithm and ordering, submodule rendering, root-commit and signature
+display, diff prefixes, attributes, and fsmonitor hook behavior.
 
 Commit metadata is emitted one record per line as `%H` (hash), `%ct`
 (committer time, Unix seconds), and `%s` (subject). `0x1F` delimits only
