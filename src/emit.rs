@@ -1353,22 +1353,491 @@ fn valid_count(raw: String) -> String {
     }
 }
 
-/// Parse registry.jsonl content into entries. Malformed lines are skipped,
-/// and numeric fields that cannot be values of the field are dropped to
-/// the missing-field default (see valid_ratio / valid_count). String
-/// fields are decoded faithfully (a value the writer escaped round-trips
-/// verbatim); terminal safety is applied at the display boundary instead
-/// — see display_safe.
-pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
+/// Why a non-empty registry.jsonl line cannot be accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryLineErrorKind {
+    /// The line does not close as a syntactically valid JSON value.
+    InvalidJson,
+    /// The line is valid JSON, but its top-level value is not an object.
+    NotObject,
+    /// The object has no first `skill` member whose value is a string.
+    MissingStringSkill,
+}
+
+/// A registry.jsonl parse failure. Parsing is all-or-nothing because the
+/// registry is an index that `mine` can regenerate: accepting a partial
+/// entry would display corrupted data as if it were a normal skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryParseError {
+    pub line: usize,
+    pub kind: RegistryLineErrorKind,
+}
+
+impl std::fmt::Display for RegistryParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.kind {
+            RegistryLineErrorKind::InvalidJson => "is not valid JSON",
+            RegistryLineErrorKind::NotObject => "is not a JSON object",
+            RegistryLineErrorKind::MissingStringSkill => "does not have a string \"skill\" field",
+        };
+        write!(f, "line {} {reason}", self.line)
+    }
+}
+
+impl std::error::Error for RegistryParseError {}
+
+#[derive(Debug, Clone, Copy)]
+enum JsonObjectState {
+    Key { allow_end: bool },
+    Colon,
+    CommaOrEnd,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum JsonArrayState {
+    Value { allow_end: bool },
+    CommaOrEnd,
+}
+
+#[derive(Debug)]
+enum JsonFrame {
+    Object {
+        state: JsonObjectState,
+        key: Option<String>,
+        is_root: bool,
+    },
+    Array {
+        state: JsonArrayState,
+    },
+}
+
+/// A small iterative JSON reader used only to establish the registry's
+/// minimum contract. It builds no value tree, so nesting depth is bounded
+/// by the input rather than by the native call stack. Other registry
+/// fields remain leniently extracted by the extract_* helpers above.
+struct JsonLineReader<'a> {
+    input: &'a str,
+    pos: usize,
+    stack: Vec<JsonFrame>,
+    root_started: bool,
+    root_is_object: bool,
+    root_complete: bool,
+    skill_seen: bool,
+    skill: Option<String>,
+}
+
+impl<'a> JsonLineReader<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            pos: 0,
+            stack: Vec::new(),
+            root_started: false,
+            root_is_object: false,
+            root_complete: false,
+            skill_seen: false,
+            skill: None,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn consume_byte(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, ()> {
+        let mut cp = 0;
+        for _ in 0..4 {
+            let digit = match self.peek().ok_or(())? {
+                b @ b'0'..=b'9' => (b - b'0') as u32,
+                b @ b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b @ b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return Err(()),
+            };
+            cp = cp * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(cp)
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        if !self.consume_byte(b'"') {
+            return Err(());
+        }
+        let mut out = String::new();
+        loop {
+            match self.peek().ok_or(())? {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    match self.peek().ok_or(())? {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'u' => {
+                            self.pos += 1;
+                            let cp = self.hex4()?;
+                            let decoded = if (0xd800..=0xdbff).contains(&cp) {
+                                if !self.consume_byte(b'\\') || !self.consume_byte(b'u') {
+                                    return Err(());
+                                }
+                                let low = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err(());
+                                }
+                                let combined = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                                char::from_u32(combined).ok_or(())?
+                            } else if (0xdc00..=0xdfff).contains(&cp) {
+                                return Err(());
+                            } else {
+                                char::from_u32(cp).ok_or(())?
+                            };
+                            out.push(decoded);
+                            continue;
+                        }
+                        _ => return Err(()),
+                    }
+                    self.pos += 1;
+                }
+                0x00..=0x1f => return Err(()),
+                _ => {
+                    let c = self.input[self.pos..].chars().next().ok_or(())?;
+                    out.push(c);
+                    self.pos += c.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<(), ()> {
+        self.consume_byte(b'-');
+        if self.consume_byte(b'0') {
+            // Leading zeroes are not part of JSON's number grammar.
+        } else {
+            match self.peek() {
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        if self.consume_byte(b'.') {
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_literal(&mut self, literal: &str) -> bool {
+        if self.input[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn note_nested_value(&mut self, string: Option<String>) -> Result<(), ()> {
+        let index = self.stack.len().checked_sub(1).ok_or(())?;
+        let awaiting_object_value = matches!(
+            self.stack.get(index),
+            Some(JsonFrame::Object {
+                state: JsonObjectState::Colon,
+                ..
+            })
+        );
+        let awaiting_array_value = matches!(
+            self.stack.get(index),
+            Some(JsonFrame::Array {
+                state: JsonArrayState::Value { .. }
+            })
+        );
+
+        if awaiting_object_value {
+            let (is_root, is_skill_key) = match self.stack.get(index) {
+                Some(JsonFrame::Object { key, is_root, .. }) => {
+                    (*is_root, key.as_deref() == Some("skill"))
+                }
+                _ => (false, false),
+            };
+            if is_root && is_skill_key && !self.skill_seen {
+                self.skill_seen = true;
+                self.skill = string;
+            }
+            if let Some(JsonFrame::Object { state, .. }) = self.stack.get_mut(index) {
+                *state = JsonObjectState::CommaOrEnd;
+            }
+            Ok(())
+        } else if awaiting_array_value {
+            if let Some(JsonFrame::Array { state }) = self.stack.get_mut(index) {
+                *state = JsonArrayState::CommaOrEnd;
+            }
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn finish_scalar(&mut self, string: Option<String>) -> Result<(), ()> {
+        if self.stack.is_empty() {
+            if self.root_started {
+                return Err(());
+            }
+            self.root_started = true;
+            self.root_is_object = false;
+            self.root_complete = true;
+            Ok(())
+        } else {
+            self.note_nested_value(string)
+        }
+    }
+
+    fn close_container(&mut self) -> Result<(), ()> {
+        self.stack.pop().ok_or(())?;
+        if self.stack.is_empty() {
+            self.root_complete = true;
+            Ok(())
+        } else {
+            self.note_nested_value(None)
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<(), ()> {
+        self.skip_ws();
+        match self.peek().ok_or(())? {
+            b'{' => {
+                self.pos += 1;
+                let is_root = self.stack.is_empty();
+                if is_root {
+                    if self.root_started {
+                        return Err(());
+                    }
+                    self.root_started = true;
+                    self.root_is_object = true;
+                }
+                self.stack.push(JsonFrame::Object {
+                    state: JsonObjectState::Key { allow_end: true },
+                    key: None,
+                    is_root,
+                });
+                Ok(())
+            }
+            b'[' => {
+                self.pos += 1;
+                if self.stack.is_empty() {
+                    if self.root_started {
+                        return Err(());
+                    }
+                    self.root_started = true;
+                    self.root_is_object = false;
+                }
+                self.stack.push(JsonFrame::Array {
+                    state: JsonArrayState::Value { allow_end: true },
+                });
+                Ok(())
+            }
+            b'"' => {
+                let value = self.parse_string()?;
+                self.finish_scalar(Some(value))
+            }
+            b'-' | b'0'..=b'9' => {
+                self.parse_number()?;
+                self.finish_scalar(None)
+            }
+            b't' if self.consume_literal("true") => self.finish_scalar(None),
+            b'f' if self.consume_literal("false") => self.finish_scalar(None),
+            b'n' if self.consume_literal("null") => self.finish_scalar(None),
+            _ => Err(()),
+        }
+    }
+
+    fn process_container(&mut self) -> Result<bool, ()> {
+        #[derive(Clone, Copy)]
+        enum Action {
+            ObjectKey { allow_end: bool },
+            ObjectColon,
+            ObjectCommaOrEnd,
+            ArrayValue { allow_end: bool },
+            ArrayCommaOrEnd,
+        }
+
+        self.skip_ws();
+        let index = self.stack.len().checked_sub(1).ok_or(())?;
+        let action = match self.stack.get(index).ok_or(())? {
+            JsonFrame::Object { state, .. } => match state {
+                JsonObjectState::Key { allow_end } => Action::ObjectKey {
+                    allow_end: *allow_end,
+                },
+                JsonObjectState::Colon => Action::ObjectColon,
+                JsonObjectState::CommaOrEnd => Action::ObjectCommaOrEnd,
+            },
+            JsonFrame::Array { state } => match state {
+                JsonArrayState::Value { allow_end } => Action::ArrayValue {
+                    allow_end: *allow_end,
+                },
+                JsonArrayState::CommaOrEnd => Action::ArrayCommaOrEnd,
+            },
+        };
+
+        match action {
+            Action::ObjectKey { allow_end } => {
+                if allow_end && self.consume_byte(b'}') {
+                    self.close_container()?;
+                    return Ok(false);
+                }
+                if self.peek() != Some(b'"') {
+                    return Err(());
+                }
+                let key = self.parse_string()?;
+                if let Some(JsonFrame::Object {
+                    key: slot, state, ..
+                }) = self.stack.get_mut(index)
+                {
+                    *slot = Some(key);
+                    *state = JsonObjectState::Colon;
+                    Ok(false)
+                } else {
+                    Err(())
+                }
+            }
+            Action::ObjectColon => {
+                if !self.consume_byte(b':') {
+                    return Err(());
+                }
+                Ok(true)
+            }
+            Action::ObjectCommaOrEnd => {
+                if self.consume_byte(b',') {
+                    if let Some(JsonFrame::Object { state, .. }) = self.stack.get_mut(index) {
+                        *state = JsonObjectState::Key { allow_end: false };
+                        return Ok(false);
+                    }
+                    return Err(());
+                }
+                if self.consume_byte(b'}') {
+                    self.close_container()?;
+                    return Ok(false);
+                }
+                Err(())
+            }
+            Action::ArrayValue { allow_end } => {
+                if allow_end && self.consume_byte(b']') {
+                    self.close_container()?;
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Action::ArrayCommaOrEnd => {
+                if self.consume_byte(b',') {
+                    if let Some(JsonFrame::Array { state }) = self.stack.get_mut(index) {
+                        *state = JsonArrayState::Value { allow_end: false };
+                        return Ok(false);
+                    }
+                    return Err(());
+                }
+                if self.consume_byte(b']') {
+                    self.close_container()?;
+                    return Ok(false);
+                }
+                Err(())
+            }
+        }
+    }
+}
+
+/// Validate the minimum registry contract for one non-empty line and
+/// return the first top-level string `skill`. The syntax check is strict
+/// JSON; duplicate members keep the reader's established first-wins rule.
+fn registry_line_skill(line: &str) -> Result<String, RegistryLineErrorKind> {
+    let mut reader = JsonLineReader::new(line);
+    let mut expecting_value = true;
+    while !reader.root_complete {
+        let step = if expecting_value {
+            reader.parse_value().map(|_| false)
+        } else {
+            reader.process_container()
+        };
+        match step {
+            Ok(needs_value) => expecting_value = needs_value,
+            Err(()) => return Err(RegistryLineErrorKind::InvalidJson),
+        }
+    }
+    reader.skip_ws();
+    if reader.pos != line.len() {
+        return Err(RegistryLineErrorKind::InvalidJson);
+    }
+    if !reader.root_is_object {
+        return Err(RegistryLineErrorKind::NotObject);
+    }
+    if !reader.skill_seen {
+        return Err(RegistryLineErrorKind::MissingStringSkill);
+    }
+    reader
+        .skill
+        .ok_or(RegistryLineErrorKind::MissingStringSkill)
+}
+
+/// Parse registry.jsonl content into entries. Every non-empty line must
+/// satisfy the minimum contract — a JSON object with a string `skill` —
+/// or the whole file fails with that line number. Numeric fields that
+/// cannot be values of the field are still dropped to the missing-field
+/// default (see valid_ratio / valid_count). String fields are decoded
+/// faithfully (a value the writer escaped round-trips verbatim); terminal
+/// safety is applied at the display boundary instead — see display_safe.
+pub fn parse_registry(content: &str) -> Result<Vec<RegistryEntry>, RegistryParseError> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    for (index, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
             continue;
         }
+        let skill = registry_line_skill(line).map_err(|kind| RegistryParseError {
+            line: index + 1,
+            kind,
+        })?;
         let entry = RegistryEntry {
-            skill: extract_string(line, "skill").unwrap_or_default(),
+            skill,
             confidence: valid_ratio(extract_number(line, "confidence").unwrap_or_default()),
             last_verified: extract_string(line, "last_verified").unwrap_or_default(),
             stability: valid_ratio(extract_number(line, "stability").unwrap_or_default()),
@@ -1382,7 +1851,7 @@ pub fn parse_registry(content: &str) -> Vec<RegistryEntry> {
             entries.push(entry);
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// A copy of an entry with control characters stripped from its string
@@ -1811,7 +2280,7 @@ mod tests {
             sources: String::new(),
         };
         let line = registry_line(&skill);
-        let entries = parse_registry(&line);
+        let entries = parse_registry(&line).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].skill, "fix-thing");
         assert_eq!(entries[0].confidence, "0.600");
@@ -1837,7 +2306,7 @@ mod tests {
         let line = registry_line(&skill);
         assert!(line.contains("\\u000b"));
         assert!(line.contains("\\u0001"));
-        let entries = parse_registry(&line);
+        let entries = parse_registry(&line).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].stale_reason.as_deref(), Some(original.as_str()));
     }
@@ -1910,7 +2379,7 @@ mod tests {
             "\n"
         );
 
-        let entries = parse_registry(content);
+        let entries = parse_registry(content).unwrap();
 
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].skill, "plain-skill");
@@ -1924,7 +2393,7 @@ mod tests {
         let alpha_duplicate = r#"{"skill":"alpha","confidence":0.900,"last_verified":"2026-02-01","stability":0.900,"usage_count":9,"success_rate":0.900,"stale":true,"stale_reason":"stale duplicate"}"#;
         let content = format!("{alpha_first}\n{beta}\n{alpha_duplicate}\n");
 
-        let entries = parse_registry(&content);
+        let entries = parse_registry(&content).unwrap();
 
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].skill, "alpha");
@@ -1937,12 +2406,12 @@ mod tests {
 
     #[test]
     fn parse_registry_drops_numeric_fields_that_cannot_be_values() {
-        // Out-of-range ratios, a negative count, and non-numeric junk are
+        // Out-of-range ratios, a negative count, and a non-numeric string are
         // not values of these fields: they fall back to the missing-field
         // default instead of being displayed as data. The entry itself is
         // kept, and its valid fields stay verbatim.
-        let line = r#"{"skill":"alpha","confidence":-5,"last_verified":"2026-01-01","stability":abc,"usage_count":-1,"success_rate":2.5,"stale":false}"#;
-        let entries = parse_registry(line);
+        let line = r#"{"skill":"alpha","confidence":-5,"last_verified":"2026-01-01","stability":"abc","usage_count":-1,"success_rate":2.5,"stale":false}"#;
+        let entries = parse_registry(line).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].confidence, "");
         assert_eq!(entries[0].stability, "");
@@ -1953,15 +2422,15 @@ mod tests {
 
     #[test]
     fn parse_registry_drops_non_finite_and_quoted_numbers() {
-        let nan = r#"{"skill":"a","confidence":NaN,"stability":inf,"usage_count":3,"success_rate":1e999}"#;
-        let entries = parse_registry(nan);
+        let nan = r#"{"skill":"a","confidence":1e999,"stability":-1e999,"usage_count":3,"success_rate":1e999}"#;
+        let entries = parse_registry(nan).unwrap();
         assert_eq!(entries[0].confidence, "");
         assert_eq!(entries[0].stability, "");
         assert_eq!(entries[0].success_rate, "");
         assert_eq!(entries[0].usage_count, "3");
         // A quoted string is not a number token, even when it looks numeric.
         let quoted = r#"{"skill":"b","confidence":"high","stability":"0.5","usage_count":"3","success_rate":null}"#;
-        let entries = parse_registry(quoted);
+        let entries = parse_registry(quoted).unwrap();
         assert_eq!(entries[0].confidence, "");
         assert_eq!(entries[0].stability, "");
         assert_eq!(entries[0].usage_count, "");
@@ -1971,37 +2440,36 @@ mod tests {
     #[test]
     fn parse_registry_keeps_boundary_numeric_values_verbatim() {
         let line = r#"{"skill":"a","confidence":0,"stability":1,"usage_count":18446744073709551615,"success_rate":0.750}"#;
-        let entries = parse_registry(line);
+        let entries = parse_registry(line).unwrap();
         assert_eq!(entries[0].confidence, "0");
         assert_eq!(entries[0].stability, "1");
         assert_eq!(entries[0].usage_count, "18446744073709551615");
         assert_eq!(entries[0].success_rate, "0.750");
         // One past u64::MAX is not a count value.
         let overflow = r#"{"skill":"b","usage_count":18446744073709551616}"#;
-        let entries = parse_registry(overflow);
+        let entries = parse_registry(overflow).unwrap();
         assert_eq!(entries[0].usage_count, "");
     }
 
     #[test]
     fn parse_registry_numeric_token_forms_pinned() {
-        // Pinned by the numeric-field probe (2026-12-10): the validators
-        // judge the token by what it parses to, and valid forms stay
-        // verbatim. A float token is not a count and drops to absent;
-        // a leading '+' parses as a u64 and stays verbatim; ratio forms
-        // `.5` and `5e-1` are the value 0.5 and stay verbatim.
-        let line = r#"{"skill":"a","confidence":.5,"stability":5e-1,"usage_count":+3,"success_rate":0.25}"#;
-        let entries = parse_registry(line);
-        assert_eq!(entries[0].confidence, ".5");
+        // The validators judge a syntactically valid JSON token by what it
+        // parses to, and valid forms stay verbatim. A float token is not a
+        // count and drops to absent; the ratio form `5e-1` is the value 0.5
+        // and stays verbatim.
+        let line = r#"{"skill":"a","confidence":0.5,"stability":5e-1,"usage_count":3,"success_rate":0.25}"#;
+        let entries = parse_registry(line).unwrap();
+        assert_eq!(entries[0].confidence, "0.5");
         assert_eq!(entries[0].stability, "5e-1");
-        assert_eq!(entries[0].usage_count, "+3");
+        assert_eq!(entries[0].usage_count, "3");
         assert_eq!(entries[0].success_rate, "0.25");
         let float_count = r#"{"skill":"b","usage_count":3.0}"#;
-        let entries = parse_registry(float_count);
+        let entries = parse_registry(float_count).unwrap();
         assert_eq!(entries[0].usage_count, "");
         // A duplicated key resolves to its first occurrence, the same
         // first-wins convention as duplicate skill rows.
         let dup = r#"{"skill":"c","confidence":0.9,"confidence":0.1}"#;
-        let entries = parse_registry(dup);
+        let entries = parse_registry(dup).unwrap();
         assert_eq!(entries[0].confidence, "0.9");
     }
 
@@ -2013,7 +2481,7 @@ mod tests {
         // line, BEL rings / garbles, and a raw control byte stored in
         // the file decodes to the same characters.
         let line = r#"{"skill":"al\u0007pha","confidence":0.5,"last_verified":"2026-01-0\u0007","stale":true,"stale_reason":"dep \u001b[31mred\u001b[0m\rOVER","description_source":"do\u0001c"}"#;
-        let entries = parse_registry(line);
+        let entries = parse_registry(line).unwrap();
         assert_eq!(entries.len(), 1);
         // Faithful at parse: the ESC is still in the parsed value.
         assert_eq!(
@@ -2039,15 +2507,15 @@ mod tests {
         // it), and ordinary non-ASCII text is untouched.
         let line =
             r#"{"skill":"ga\tma","confidence":0.5,"stale":true,"stale_reason":"old\nFAKE-ROW"}"#;
-        let entries = parse_registry(line);
+        let entries = parse_registry(line).unwrap();
         let shown = display_safe(&entries[0]);
         assert_eq!(shown.skill, "ga\tma");
         assert_eq!(shown.stale_reason.as_deref(), Some("oldFAKE-ROW"));
         let bidi = "{\"skill\":\"de\u{202e}l\",\"confidence\":0.5}";
-        let entries = parse_registry(bidi);
+        let entries = parse_registry(bidi).unwrap();
         assert_eq!(display_safe(&entries[0]).skill, "del");
         let jp = r#"{"skill":"alpha","confidence":0.5,"stale":true,"stale_reason":"依存が更新されたため"}"#;
-        let entries = parse_registry(jp);
+        let entries = parse_registry(jp).unwrap();
         assert_eq!(
             display_safe(&entries[0]).stale_reason.as_deref(),
             Some("依存が更新されたため")
@@ -2064,11 +2532,11 @@ mod tests {
         // wherever they sit in the line, so field order does not matter.
         let dup =
             r#"{"skill":"first","skill":"second","stale":true,"stale":false,"confidence":0.5}"#;
-        let entries = parse_registry(dup);
+        let entries = parse_registry(dup).unwrap();
         assert_eq!(entries[0].skill, "first");
         assert!(entries[0].stale);
         let shuffled = r#"{"stale":true,"success_rate":0.25,"usage_count":7,"stability":0.5,"last_verified":"2026-01-01","confidence":0.5,"skill":"a"}"#;
-        let entries = parse_registry(shuffled);
+        let entries = parse_registry(shuffled).unwrap();
         assert_eq!(entries[0].skill, "a");
         assert_eq!(entries[0].confidence, "0.5");
         assert_eq!(entries[0].last_verified, "2026-01-01");
@@ -2080,21 +2548,28 @@ mod tests {
 
     #[test]
     fn parse_registry_bool_token_must_be_exact() {
-        // A token that merely starts with a bool (`truex`, `falsey`) is
-        // not a value of the field: it is treated as absent (stale falls
-        // back to false), the same rule valid_ratio / valid_count apply
-        // to numeric tokens. Exact tokens with any JSON delimiter still
-        // parse.
+        // A token that merely starts with a bool (`truex`, `falsey`) is not
+        // valid JSON, so the minimum contract rejects the whole line. Exact
+        // tokens with any JSON delimiter still parse.
         let junk_true = r#"{"skill":"a","stale":truex}"#;
-        assert!(!parse_registry(junk_true)[0].stale);
+        assert_eq!(
+            parse_registry(junk_true).unwrap_err().kind,
+            RegistryLineErrorKind::InvalidJson
+        );
         let junk_false = r#"{"skill":"b","stale":falsey}"#;
-        assert!(!parse_registry(junk_false)[0].stale);
+        assert_eq!(
+            parse_registry(junk_false).unwrap_err().kind,
+            RegistryLineErrorKind::InvalidJson
+        );
         let exact = r#"{"skill":"c","stale":true}"#;
-        assert!(parse_registry(exact)[0].stale);
+        assert!(parse_registry(exact).unwrap()[0].stale);
         let spaced = r#"{"skill":"d","stale": true , "confidence":0.5}"#;
-        assert!(parse_registry(spaced)[0].stale);
+        assert!(parse_registry(spaced).unwrap()[0].stale);
         let at_end = r#"{"skill":"e","stale":true"#;
-        assert!(parse_registry(at_end)[0].stale);
+        assert_eq!(
+            parse_registry(at_end).unwrap_err().kind,
+            RegistryLineErrorKind::InvalidJson
+        );
     }
 
     #[test]
@@ -2104,16 +2579,136 @@ mod tests {
         // field, because the writer escapes the quotes (`\"key\":`), so
         // the `"key":` needle never matches inside a stored value.
         let line = r#"{"skill":"a","last_verified":"\"confidence\": 9","confidence":0.5}"#;
-        let entries = parse_registry(line);
+        let entries = parse_registry(line).unwrap();
         assert_eq!(entries[0].confidence, "0.5");
         assert_eq!(entries[0].last_verified, "\"confidence\": 9");
         let line = r#"{"description_source":"\"skill\": \"evil\"","skill":"real"}"#;
-        let entries = parse_registry(line);
+        let entries = parse_registry(line).unwrap();
         assert_eq!(entries[0].skill, "real");
         assert_eq!(
             entries[0].description_source.as_deref(),
             Some("\"skill\": \"evil\"")
         );
+    }
+
+    #[test]
+    fn parse_registry_rejects_broken_lines_with_line_number_and_reason() {
+        let valid = r#"{"skill":"valid","confidence":0.500}"#;
+        let cases = [
+            (r#"{"skill":"truncated"#, RegistryLineErrorKind::InvalidJson),
+            (r#"[{"skill":"array"}]"#, RegistryLineErrorKind::NotObject),
+            ("null", RegistryLineErrorKind::NotObject),
+            (r#"{}"#, RegistryLineErrorKind::MissingStringSkill),
+            (
+                r#"{"skill":null}"#,
+                RegistryLineErrorKind::MissingStringSkill,
+            ),
+            (r#"{"skill":2}"#, RegistryLineErrorKind::MissingStringSkill),
+            (
+                r#"{"nested":{"skill":"not-top-level"}}"#,
+                RegistryLineErrorKind::MissingStringSkill,
+            ),
+        ];
+
+        for (broken, kind) in cases {
+            let content = format!("{valid}\n\n{broken}\n");
+            let err = parse_registry(&content).unwrap_err();
+            assert_eq!(err.line, 3, "{broken}");
+            assert_eq!(err.kind, kind, "{broken}");
+        }
+    }
+
+    #[test]
+    fn parse_registry_json_syntax_probe_pinned() {
+        let valid = [
+            r#"{"skill":"a"}"#,
+            r#"{"skill":"a","x":{},"y":[]}"#,
+            r#"{"skill":"a","x":[0,-1,0.5,1e+2,true,false,null,"s"]}"#,
+            r#"{"skill":"a","x":{"a":[{"b":"c"}]}}"#,
+            r#"{"skill":"a","x":"\uD83D\uDE00"}"#,
+            "{ \t\"skill\" : \"a\" , \"x\" : 0.5e-2 }",
+        ];
+        for line in valid {
+            assert_eq!(
+                parse_registry(line).unwrap()[0].skill,
+                "a",
+                "valid line rejected: {line:?}"
+            );
+        }
+
+        let invalid_control = "{\"skill\":\"a\",\"x\":\"bad\u{1}\"}";
+        let invalid = [
+            r#"{"skill":"a",}"#,
+            r#"{"skill":"a" "x":1}"#,
+            r#"{"skill":"a","x":01}"#,
+            r#"{"skill":"a","x":+1}"#,
+            r#"{"skill":"a","x":.5}"#,
+            r#"{"skill":"a","x":1.}"#,
+            r#"{"skill":"a","x":1e}"#,
+            r#"{"skill":"a","x":tru}"#,
+            r#"{"skill":"a","x":"\q"}"#,
+            r#"{"skill":"a","x":"\ud800"}"#,
+            invalid_control,
+            r#"{"skill":"a","x":[1,]}"#,
+            r#"{"skill":"a","x":{"a":}}"#,
+            r#"{"skill":"a"} {"skill":"b"}"#,
+        ];
+        for line in invalid {
+            assert_eq!(
+                parse_registry(line).unwrap_err().kind,
+                RegistryLineErrorKind::InvalidJson,
+                "invalid line accepted: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_registry_empty_blank_and_unterminated_final_line_stay_legal() {
+        assert!(parse_registry("").unwrap().is_empty());
+        assert!(parse_registry("\n  \n\t\n").unwrap().is_empty());
+
+        let entries = parse_registry(r#"{"skill":"final","confidence":0.500}"#).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].skill, "final");
+    }
+
+    #[test]
+    fn parse_registry_accepts_nested_unknown_fields_and_huge_valid_lines() {
+        let nested =
+            r#"{"skill":"nested-ok","extra":{"deep":[true,null,{"text":"value"}],"empty":{}}}"#;
+        let entries = parse_registry(nested).unwrap();
+        assert_eq!(entries[0].skill, "nested-ok");
+
+        let depth = 10_000;
+        let deep = format!(
+            "{{\"skill\":\"deep-ok\",\"extra\":{}0{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let entries = parse_registry(&deep).unwrap();
+        assert_eq!(entries[0].skill, "deep-ok");
+
+        let huge_reason = "x".repeat(6_300_000);
+        let line = format!(
+            "{{\"skill\":\"huge\",\"confidence\":0.500,\"stale_reason\":\"{huge_reason}\"}}"
+        );
+        let entries = parse_registry(&line).unwrap();
+        assert_eq!(entries[0].skill, "huge");
+        assert_eq!(
+            entries[0].stale_reason.as_deref(),
+            Some(huge_reason.as_str())
+        );
+    }
+
+    #[test]
+    fn parse_registry_duplicate_skill_first_type_wins() {
+        let string_first = r#"{"skill":"first","skill":null}"#;
+        let entries = parse_registry(string_first).unwrap();
+        assert_eq!(entries[0].skill, "first");
+
+        let non_string_first = r#"{"skill":null,"skill":"second"}"#;
+        let err = parse_registry(non_string_first).unwrap_err();
+        assert_eq!(err.kind, RegistryLineErrorKind::MissingStringSkill);
     }
 
     #[test]
@@ -2124,7 +2719,7 @@ mod tests {
             "{\"skill\":\"gamma\",\"confidence\":0.700}\n",
         );
 
-        let entries = parse_registry(content);
+        let entries = parse_registry(content).unwrap();
 
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].skill, "alpha");
@@ -2140,7 +2735,7 @@ mod tests {
         let line = r#"{"skill":"alpha","confidence":0.500,"last_verified":"2026-01-01"}"#;
         let content = format!("{line}\n{line}\n");
 
-        let entries = parse_registry(&content);
+        let entries = parse_registry(&content).unwrap();
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].skill, "alpha");
@@ -2152,8 +2747,8 @@ mod tests {
         let compact = "{\"skill\":\"alpha\",\"confidence\":0.600,\"last_verified\":\"2026-01-01\",\"stability\":0.500,\"usage_count\":3,\"success_rate\":0.750,\"stale\":true,\"stale_reason\":\"dependency bump\",\"description_source\":\"local-llm\"}";
         let spaced = "{\"skill\": \t\"alpha\", \"confidence\": 0.600, \"last_verified\": \"2026-01-01\", \"stability\": 0.500, \"usage_count\": 3, \"success_rate\": 0.750, \"stale\": true, \"stale_reason\":\t\"dependency bump\", \"description_source\": \"local-llm\"}";
 
-        let compact_entries = parse_registry(compact);
-        let spaced_entries = parse_registry(spaced);
+        let compact_entries = parse_registry(compact).unwrap();
+        let spaced_entries = parse_registry(spaced).unwrap();
 
         assert_eq!(compact_entries.len(), 1);
         assert_eq!(spaced_entries, compact_entries);
@@ -2178,7 +2773,13 @@ mod tests {
         assert_eq!(extract_string(compact_unquoted, "skill"), None);
         assert_eq!(extract_string(spaced_unquoted, "skill"), None);
         assert_eq!(extract_string(tabbed_unquoted, "skill"), None);
-        assert!(parse_registry(spaced_unquoted).is_empty());
-        assert!(parse_registry(tabbed_unquoted).is_empty());
+        assert_eq!(
+            parse_registry(spaced_unquoted).unwrap_err().kind,
+            RegistryLineErrorKind::InvalidJson
+        );
+        assert_eq!(
+            parse_registry(tabbed_unquoted).unwrap_err().kind,
+            RegistryLineErrorKind::InvalidJson
+        );
     }
 }
