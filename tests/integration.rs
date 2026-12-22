@@ -72,6 +72,45 @@ fn build_pattern_repo(dir: &Path) {
     }
 }
 
+fn build_large_line_pattern_repo(dir: &Path, line_len: usize) {
+    init_repo(dir);
+    for file in ["a.cfg", "b.cfg", "c.cfg"] {
+        write(
+            dir,
+            file,
+            "shared = 0
+",
+        );
+    }
+    commit_all(dir, "chore: initial import", "2026-01-01T00:00:00Z");
+
+    for (file, suffix) in [("a.cfg", 'A'), ("b.cfg", 'B'), ("c.cfg", 'C')] {
+        let huge = format!("{}{suffix}", "x".repeat(line_len));
+        write(
+            dir,
+            file,
+            &format!(
+                "shared = 1
+huge = {huge}
+"
+            ),
+        );
+    }
+    let days = [
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-04T00:00:00Z",
+    ];
+    for (i, file) in ["a.cfg", "b.cfg", "c.cfg"].iter().enumerate() {
+        git(dir, &["add", file], days[i]);
+        git(
+            dir,
+            &["commit", "-q", "-m", "fix: raise timeout and retries"],
+            days[i],
+        );
+    }
+}
+
 /// Read a directory tree into a map of relative path -> bytes.
 fn read_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
@@ -203,6 +242,25 @@ fn run_verify(out: &Path, repos: &[&Path]) -> std::process::Output {
     command.output().expect("toishi should run")
 }
 
+#[cfg(target_os = "linux")]
+fn run_verify_with_address_space_limit(
+    out: &Path,
+    repo: &Path,
+    limit_kib: usize,
+) -> std::process::Output {
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("ulimit -v {limit_kib}; exec \"$@\""))
+        .arg("toishi-test")
+        .arg(env!("CARGO_BIN_EXE_toishi"))
+        .args(["verify", "raise-timeout-and-retries", "--out"])
+        .arg(out)
+        .arg("--repo")
+        .arg(repo)
+        .output()
+        .expect("toishi should run")
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("toishi-it-{tag}-{}", std::process::id()));
     if dir.exists() {
@@ -318,10 +376,75 @@ fn verifies_recorded_sources_without_requiring_them_on_head() {
     assert_eq!(replay.status.code(), Some(1), "{replay:?}");
     assert!(String::from_utf8_lossy(&replay.stderr).contains("invalid source manifest"));
 
+    fs::write(
+        skill_dir.join("sources.txt"),
+        b"unsupported-header\nnot-a-commit\n\xff",
+    )
+    .unwrap();
+    let replay = run_verify(&out, &[&repo]);
+    assert_eq!(replay.status.code(), Some(1), "{replay:?}");
+    assert!(
+        String::from_utf8_lossy(&replay.stderr).contains("stream did not contain valid UTF-8"),
+        "stderr: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+
     fs::remove_file(skill_dir.join("sources.txt")).unwrap();
     let replay = run_verify(&out, &[&repo]);
     assert_eq!(replay.status.code(), Some(1), "{replay:?}");
     assert!(String::from_utf8_lossy(&replay.stderr).contains("re-mine"));
+    fs::remove_dir_all(&base).ok();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_oversized_source_manifest_fails_without_memory_panic() {
+    use std::fmt::Write as _;
+
+    let base = temp_dir("verify-oversized-sources");
+    let repo = base.join("repo");
+    build_pattern_repo(&repo);
+    let out = base.join("out");
+    let result = run_mine(&repo, &out, &[]);
+    assert!(result.status.success(), "{result:?}");
+    let normal = run_verify_with_address_space_limit(&out, &repo, 32_768);
+    assert!(normal.status.success(), "{normal:?}");
+
+    let count = (16 * 1024 * 1024) / 41;
+    let mut manifest = String::with_capacity(count * 41 + 24);
+    manifest.push_str("toishi-sources-v1 short\n");
+    for i in 0..count {
+        writeln!(&mut manifest, "{i:040x}").unwrap();
+    }
+    fs::write(out.join("raise-timeout-and-retries/sources.txt"), manifest).unwrap();
+
+    let replay = run_verify_with_address_space_limit(&out, &repo, 32_768);
+    assert_eq!(replay.status.code(), Some(1), "{replay:?}");
+    let stderr = String::from_utf8_lossy(&replay.stderr);
+    assert!(
+        stderr.contains("source commit 0000000000000000000000000000000000000000 not found"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn verify_accepts_generated_skill_larger_than_one_mib() {
+    let base = temp_dir("verify-large-generated-skill");
+    let repo = base.join("repo");
+    build_large_line_pattern_repo(&repo, 200_000);
+    let out = base.join("out");
+    let result = run_mine(&repo, &out, &[]);
+    assert!(result.status.success(), "{result:?}");
+    let skill_path = out.join("raise-timeout-and-retries/SKILL.md");
+    assert!(
+        fs::metadata(&skill_path).unwrap().len() > 1024 * 1024,
+        "SKILL.md size: {}",
+        fs::metadata(&skill_path).unwrap().len()
+    );
+    let replay = run_verify(&out, &[&repo]);
+    assert!(replay.status.success(), "{replay:?}");
     fs::remove_dir_all(&base).ok();
 }
 

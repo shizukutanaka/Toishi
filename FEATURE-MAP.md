@@ -130,8 +130,8 @@ All values measured from the source (file → identifier).
 ## 4. How to verify this map
 
 - **Test suite**: `cargo test --offline` — current measurement: lib unit
-  tests 103 passed, integration tests 29 passed, bin/doc tests 0
-  (132 total, 0 failed). Includes the determinism check (byte-identical
+  tests 103 passed, integration tests 31 passed, bin unit tests 4 passed,
+  doc tests 0 (138 total, 0 failed). Includes the determinism check (byte-identical
   output across two runs on a fixture repo) in `tests/integration.rs`.
 - **CLI surface**: compare §1.1/§1.2 against the `USAGE` const in
   `src/main.rs` and `parse_options()`.
