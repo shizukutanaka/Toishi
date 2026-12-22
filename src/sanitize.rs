@@ -31,7 +31,7 @@ pub const SECRET_MIN_LEN: usize = 12;
 /// True for characters that must never reach a terminal or an agent's
 /// instruction surface: zero-width and bidirectional controls, plus
 /// C0/C1 control characters other than tab.
-fn is_dropped_control(c: char) -> bool {
+pub(crate) fn is_dropped_control(c: char) -> bool {
     match c {
         // Zero-width space / non-joiner / joiner, word joiner, BOM.
         '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' => true,
