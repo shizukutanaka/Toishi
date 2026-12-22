@@ -373,7 +373,16 @@ fn cmd_list(args: &[String]) -> u8 {
             return 1;
         }
     };
-    let entries = emit::parse_registry(&content);
+    let entries = match emit::parse_registry(&content) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!(
+                "error: invalid {}: {e}\n(hint: repair the file or regenerate it by running `toishi mine`)",
+                registry_path.display()
+            );
+            return 1;
+        }
+    };
     if entries.is_empty() {
         println!("no skills recorded in {}", registry_path.display());
         return 0;

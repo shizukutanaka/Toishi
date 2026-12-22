@@ -231,6 +231,14 @@ fn run_mine(repo: &Path, out: &Path, extra: &[&str]) -> std::process::Output {
         .expect("toishi should run")
 }
 
+fn run_list(out: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_toishi"))
+        .args(["list", "--out"])
+        .arg(out)
+        .output()
+        .expect("toishi should run")
+}
+
 fn run_verify(out: &Path, repos: &[&Path]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_toishi"));
     command
@@ -720,6 +728,109 @@ fn failed_remining_preserves_previous_output() {
         original_sources
     );
     assert!(out.join("registry.jsonl").is_dir());
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn list_rejects_truncated_registry_line_without_partial_entries() {
+    let base = temp_dir("list-truncated-registry");
+    let out = base.join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("registry.jsonl"),
+        concat!(
+            "{\"skill\":\"valid\",\"confidence\":0.500}\n",
+            "{\"skill\":\"truncated\""
+        ),
+    )
+    .unwrap();
+
+    let list = run_list(&out);
+    assert_eq!(list.status.code(), Some(1), "{list:?}");
+    let stderr = String::from_utf8_lossy(&list.stderr);
+    assert!(stderr.contains("line 2"), "{stderr}");
+    assert!(stderr.contains("not valid JSON"), "{stderr}");
+    assert!(stderr.contains("toishi mine"), "{stderr}");
+    assert!(list.stdout.is_empty(), "{list:?}");
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn list_rejects_non_object_and_non_string_skill_lines() {
+    let base = temp_dir("list-invalid-registry-shapes");
+    for (name, line, reason) in [
+        ("array", "[{\"skill\":\"valid\"}]", "not a JSON object"),
+        (
+            "numeric-skill",
+            "{\"skill\":2}",
+            "does not have a string \"skill\" field",
+        ),
+    ] {
+        let out = base.join(name);
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("registry.jsonl"), format!("{line}\n")).unwrap();
+        let list = run_list(&out);
+        assert_eq!(list.status.code(), Some(1), "{name}: {list:?}");
+        let stderr = String::from_utf8_lossy(&list.stderr);
+        assert!(stderr.contains("line 1"), "{name}: {stderr}");
+        assert!(stderr.contains(reason), "{name}: {stderr}");
+        assert!(list.stdout.is_empty(), "{name}: {list:?}");
+    }
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn list_accepts_empty_and_unterminated_final_registry_lines() {
+    let base = temp_dir("list-valid-registry-shapes");
+
+    let empty = base.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    fs::write(empty.join("registry.jsonl"), "").unwrap();
+    let list = run_list(&empty);
+    assert!(list.status.success(), "{list:?}");
+    assert!(String::from_utf8_lossy(&list.stdout).contains("no skills recorded"));
+
+    let unterminated = base.join("unterminated");
+    fs::create_dir_all(&unterminated).unwrap();
+    fs::write(
+        unterminated.join("registry.jsonl"),
+        "{\"skill\":\"final\",\"confidence\":0.500}",
+    )
+    .unwrap();
+    let list = run_list(&unterminated);
+    assert!(list.status.success(), "{list:?}");
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(stdout.contains("final"), "{stdout}");
+    assert!(stdout.contains("fresh"), "{stdout}");
+
+    let huge = base.join("huge");
+    fs::create_dir_all(&huge).unwrap();
+    let reason = "dependency bump detail ".repeat(280_000);
+    assert!(reason.len() > 6_300_000);
+    fs::write(
+        huge.join("registry.jsonl"),
+        format!(
+            "{{\"skill\":\"huge-valid\",\"confidence\":0.500,\"stale\":true,\"stale_reason\":\"{reason}\"}}"
+        ),
+    )
+    .unwrap();
+    let list = run_list(&huge);
+    assert!(list.status.success(), "{list:?}");
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        stdout.contains("huge-valid"),
+        "stdout len: {}",
+        stdout.len()
+    );
+    assert!(stdout.contains("stale"), "stdout len: {}", stdout.len());
+    assert!(
+        stdout.len() > 6_300_000,
+        "huge stale reason was not displayed: {} bytes",
+        stdout.len()
+    );
+
     fs::remove_dir_all(&base).ok();
 }
 
