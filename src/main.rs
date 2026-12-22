@@ -13,6 +13,7 @@
 //! - 3: candidates existed but the security gate rejected all of them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -354,6 +355,37 @@ fn mine(
     Ok(0)
 }
 
+fn scan_registry_has_entries<R: BufRead>(
+    reader: &mut R,
+) -> io::Result<Result<bool, emit::RegistryParseError>> {
+    let mut entries_exist = false;
+    let mut line = String::new();
+    let mut line_number = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        line_number += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let skill = match emit::validate_registry_line(&line) {
+            Ok(skill) => skill,
+            Err(kind) => {
+                return Ok(Err(emit::RegistryParseError {
+                    line: line_number,
+                    kind,
+                }));
+            }
+        };
+        if !skill.is_empty() {
+            entries_exist = true;
+        }
+    }
+    Ok(Ok(entries_exist))
+}
+
 fn cmd_list(args: &[String]) -> u8 {
     let opts = match parse_options(args, "list") {
         Ok(o) => o,
@@ -363,8 +395,8 @@ fn cmd_list(args: &[String]) -> u8 {
         }
     };
     let registry_path = opts.out.join("registry.jsonl");
-    let content = match std::fs::read_to_string(&registry_path) {
-        Ok(c) => c,
+    let mut file = match std::fs::File::open(&registry_path) {
+        Ok(file) => file,
         Err(e) => {
             eprintln!(
                 "error: cannot read {}: {e}\n(hint: run `toishi mine` first)",
@@ -373,43 +405,82 @@ fn cmd_list(args: &[String]) -> u8 {
             return 1;
         }
     };
-    let entries = match emit::parse_registry(&content) {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!(
-                "error: invalid {}: {e}\n(hint: repair the file or regenerate it by running `toishi mine`)",
-                registry_path.display()
-            );
-            return 1;
+
+    // Validate the whole registry before printing anything. The display pass
+    // below streams rows, so this first pass is what preserves list's
+    // all-or-nothing behavior for a malformed later line without retaining
+    // either the file or the parsed entries.
+    let entries_exist = {
+        let mut reader = BufReader::new(&file);
+        match scan_registry_has_entries(&mut reader) {
+            Ok(Ok(exist)) => exist,
+            Ok(Err(e)) => {
+                eprintln!(
+                    "error: invalid {}: {e}\n(hint: repair the file or regenerate it by running `toishi mine`)",
+                    registry_path.display()
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "error: cannot read {}: {e}\n(hint: run `toishi mine` first)",
+                    registry_path.display()
+                );
+                return 1;
+            }
         }
     };
-    if entries.is_empty() {
+    if !entries_exist {
         println!("no skills recorded in {}", registry_path.display());
         return 0;
     }
-    println!(
-        "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",
-        "SKILL", "CONFIDENCE", "LAST VERIFIED", "STABILITY", "USED", "SUCCESS", "STATUS"
-    );
-    for entry in &entries {
-        // Stored strings are untrusted at the terminal: print a
-        // control-stripped copy (see emit::display_safe).
-        let entry = emit::display_safe(entry);
-        let status = if entry.stale { "stale" } else { "fresh" };
-        println!(
-            "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",
-            entry.skill,
-            entry.confidence,
-            entry.last_verified,
-            entry.stability,
-            entry.usage_count,
-            entry.success_rate,
-            status
+
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        eprintln!(
+            "error: cannot read {}: {e}\n(hint: run `toishi mine` first)",
+            registry_path.display()
         );
-        if let Some(reason) = &entry.stale_reason {
-            println!("    stale reason: {reason}");
-        }
+        return 1;
     }
-    println!("{} skill(s)", entries.len());
+    let write_result = (|| -> io::Result<()> {
+        let mut reader = BufReader::new(&file);
+        let stdout = io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        writeln!(
+            out,
+            "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",
+            "SKILL", "CONFIDENCE", "LAST VERIFIED", "STABILITY", "USED", "SUCCESS", "STATUS"
+        )?;
+        let mut rows = 0usize;
+        let mut seen = BTreeSet::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let skill = emit::validate_registry_line(&line).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "registry changed while being listed",
+                )
+            })?;
+            if skill.is_empty() || seen.contains(&skill) {
+                continue;
+            }
+            emit::write_registry_display_row(&line, &skill, &mut out)?;
+            seen.insert(skill);
+            rows += 1;
+        }
+        writeln!(out, "{} skill(s)", rows)?;
+        out.flush()
+    })();
+    if let Err(e) = write_result {
+        eprintln!("error: cannot write list output: {e}");
+        return 1;
+    }
     0
 }

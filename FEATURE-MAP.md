@@ -20,7 +20,7 @@ modules, the output files, and the Claude Code plugin hooks.
 | Command | Entry point | Purpose | Notes |
 |---|---|---|---|
 | `toishi mine` | `cmd_mine()` → `mine()` in `src/main.rs` | Mine one or more local repos and emit skills | Pipeline: collect → classify → sanitize → normalize/fingerprint → cluster → gate → emit |
-| `toishi list` | `cmd_list()` in `src/main.rs` | Print skills recorded in `<out>/registry.jsonl` | Columns: SKILL / CONFIDENCE / LAST VERIFIED / STABILITY / USED / SUCCESS / STATUS; stored strings are control-stripped via `emit::display_safe` before printing |
+| `toishi list` | `cmd_list()` in `src/main.rs` | Print skills recorded in `<out>/registry.jsonl` | Columns: SKILL / CONFIDENCE / LAST VERIFIED / STABILITY / USED / SUCCESS / STATUS; the registry is read line-by-line in a validation pass before a streaming display pass; stored strings are control-stripped at the display boundary |
 | `toishi verify <skill>` | `verify::run()` in `src/verify.rs` (binary-local `mod verify`) | Replay the skill's recorded source commits and compare the regenerated `SKILL.md` byte-for-byte | Read-only; never writes files; needs `<out>/<skill>/sources.txt` |
 | `toishi --help` / `-h` / `help` | `USAGE` const in `src/main.rs` | Print usage | Exit 0 |
 
@@ -58,7 +58,7 @@ existed but the security gate rejected all of them.
 | `normalize` | `normalize_line`, `fingerprint`, `fnv1a_64`, `STRING_PLACEHOLDER` (`⟨S⟩`), `NUMBER_PLACEHOLDER` (`⟨N⟩`) | String/numeric literals → placeholders, whitespace collapse; FNV-1a 64-bit fingerprint of `sign + text` |
 | `ast` | `normalize_commit_ast`, `DiffMode::{Line, Ast}`, `DiffMode::parse` | Zero-dependency structural normalization: comment stripping, balanced-delimiter joining, identifier alpha-renaming, code-motion cancellation |
 | `cluster` | `cluster`, `candidates`, `jaccard`, `Cluster::support`, `JACCARD_THRESHOLD`, `DEFAULT_SUPPORT` | Greedy clustering against each cluster's representative set in ascending commit-hash order |
-| `emit` | `build_skills`, `build_skills_with_mode`, `replay_skill`, `write_outputs`, `registry_line`, `rejection_line`, `parse_registry`, `display_safe`, `slugify`, `is_valid_skill_name`, `initial_confidence`, `sources_header`, `apply_staleness` | Builds `SKILL.md` (trigger-rich description from imperative phrase + identifiers + path glob), registry/rejected lines; removes stale outputs on re-mine |
+| `emit` | `build_skills`, `build_skills_with_mode`, `replay_skill`, `write_outputs`, `registry_line`, `rejection_line`, `parse_registry`, `validate_registry_line`, `write_registry_display_row`, `display_safe`, `slugify`, `is_valid_skill_name`, `initial_confidence`, `sources_header`, `apply_staleness` | Builds `SKILL.md` (trigger-rich description from imperative phrase + identifiers + path glob), registry/rejected lines; removes stale outputs on re-mine |
 | `staleness` | `detect_dep_bumps`, `evaluate_staleness`, `ManifestCommit`, `DepBump`, `MANIFEST_PATHSPECS` | Breaking-bump detection over 4 manifest pathspecs (`**/Cargo.toml`, `**/package.json`, `**/go.mod`, `**/pyproject.toml`) + repo-relative inactivity decay |
 | `llm` | `refine_skills`, `run_local_llm`, `build_prompt`, `clean_llm_description`, `apply_refined_description`, `LOCAL_LLM_SOURCE` (`"local-llm"`) | Optional `--llm-cmd` description refinement (stdin → stdout); output is re-checked by the security gate and labeled `description_source: local-llm` |
 | (lib root) | `Commit`, `DiffLine`, `NormLine`, `CommitPattern`, `date_from_unix`, `json_escape` | Shared types; civil-from-days date conversion (no date crate) |
@@ -83,7 +83,7 @@ path end to end.
 |---|---|---|
 | 1 | Build | `cargo build --release` (only runtime prerequisite: `git` on `PATH`) |
 | 2 | Mine a repo | `toishi mine --repo <path>` → stdout report (`scanned …` / `found …` / `emitted …`) |
-| 3 | Inspect the result | `toishi list` (reads `<out>/registry.jsonl` via `emit::parse_registry`) |
+| 3 | Inspect the result | `toishi list` (reads `<out>/registry.jsonl` line-by-line without retaining the whole file) |
 | 4 | Replay-check one skill | `toishi verify <skill-name> --repo <path>` → `verified <name>: reproduced SKILL.md from N source commits`, exit 0 |
 
 Measured run (2026-12-12, this repository mined with the debug build of
@@ -130,8 +130,8 @@ All values measured from the source (file → identifier).
 ## 4. How to verify this map
 
 - **Test suite**: `cargo test --offline` — current measurement: lib unit
-  tests 108 passed, integration tests 34 passed, bin unit tests 4 passed,
-  doc tests 0 (146 total, 0 failed). Includes the determinism check (byte-identical
+  tests 109 passed, integration tests 34 passed, bin unit tests 4 passed,
+  doc tests 0 (147 total, 0 failed). Includes the determinism check (byte-identical
   output across two runs on a fixture repo) in `tests/integration.rs`.
 - **CLI surface**: compare §1.1/§1.2 against the `USAGE` const in
   `src/main.rs` and `parse_options()`.

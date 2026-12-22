@@ -1243,15 +1243,48 @@ pub struct RegistryEntry {
     pub description_source: Option<String>,
 }
 
-/// Extract a `"key":"value"` string field from a JSON object line.
-fn extract_string(line: &str, key: &str) -> Option<String> {
+/// The byte index just after the opening quote of a `"key":"value"`
+/// string field, using the registry extractor's established first-match rule.
+fn string_field_start(line: &str, key: &str) -> Option<usize> {
     let needle = format!("\"{key}\":");
     let start = line.find(&needle)? + needle.len();
     let rest = line[start..].trim_start_matches(|c| c == ' ' || c == '\t');
     if !rest.starts_with('"') {
         return None;
     }
-    let rest = &rest[1..];
+    Some(line.len() - rest.len() + 1)
+}
+
+fn hex4_chars(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut cp = 0;
+    for _ in 0..4 {
+        cp = cp * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(cp)
+}
+
+fn decode_unicode_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    let cp = hex4_chars(chars)?;
+    let decoded = if (0xd800..=0xdbff).contains(&cp) {
+        if chars.next()? != '\\' || chars.next()? != 'u' {
+            return None;
+        }
+        let low = hex4_chars(chars)?;
+        if !(0xdc00..=0xdfff).contains(&low) {
+            return None;
+        }
+        let combined = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        char::from_u32(combined)?
+    } else {
+        char::from_u32(cp)?
+    };
+    Some(decoded)
+}
+
+/// Extract a `"key":"value"` string field from a JSON object line.
+fn extract_string(line: &str, key: &str) -> Option<String> {
+    let start = string_field_start(line, key)?;
+    let rest = &line[start..];
     let mut out = String::new();
     let mut chars = rest.chars();
     loop {
@@ -1266,37 +1299,103 @@ fn extract_string(line: &str, key: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 'r' => out.push('\r'),
-                'u' => {
-                    fn hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
-                        let mut cp = 0;
-                        for _ in 0..4 {
-                            cp = cp * 16 + chars.next()?.to_digit(16)?;
-                        }
-                        Some(cp)
-                    }
-
-                    let cp = hex4(&mut chars)?;
-                    let decoded = if (0xd800..=0xdbff).contains(&cp) {
-                        if chars.next()? != '\\' || chars.next()? != 'u' {
-                            return None;
-                        }
-                        let low = hex4(&mut chars)?;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return None;
-                        }
-                        let combined = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
-                        char::from_u32(combined)?
-                    } else {
-                        char::from_u32(cp)?
-                    };
-                    out.push(decoded);
-                }
+                'u' => out.push(decode_unicode_escape(&mut chars)?),
                 other => out.push(other),
             },
             c => out.push(c),
         }
     }
     Some(out)
+}
+
+fn push_display_char<W: std::io::Write>(
+    c: char,
+    out: &mut W,
+    buf: &mut [u8; 8192],
+    used: &mut usize,
+) -> std::io::Result<()> {
+    if crate::sanitize::is_dropped_control(c) {
+        return Ok(());
+    }
+    let mut encoded = [0u8; 4];
+    let encoded = c.encode_utf8(&mut encoded).as_bytes();
+    if *used + encoded.len() > buf.len() {
+        out.write_all(&buf[..*used])?;
+        *used = 0;
+    }
+    buf[*used..*used + encoded.len()].copy_from_slice(encoded);
+    *used += encoded.len();
+    Ok(())
+}
+
+fn invalid_registry_string() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid registry string")
+}
+
+/// Decode one JSON string body directly to the writer, applying the same
+/// display-boundary control stripping as display_safe without materializing
+/// either the faithful value or its display copy.
+fn write_json_string_display<W: std::io::Write>(body: &str, out: &mut W) -> std::io::Result<()> {
+    let mut chars = body.chars();
+    let mut buf = [0u8; 8192];
+    let mut used = 0usize;
+    loop {
+        let c = match chars.next().ok_or_else(|| invalid_registry_string())? {
+            '"' => break,
+            '\\' => match chars.next().ok_or_else(|| invalid_registry_string())? {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'u' => {
+                    decode_unicode_escape(&mut chars).ok_or_else(|| invalid_registry_string())?
+                }
+                other => other,
+            },
+            c => c,
+        };
+        push_display_char(c, out, &mut buf, &mut used)?;
+    }
+    out.write_all(&buf[..used])
+}
+
+/// Write one already contract-valid registry line in exactly the list
+/// display form. Large string values (notably stale_reason) are decoded
+/// straight to `out` rather than being copied into an intermediate
+/// RegistryEntry.
+pub fn write_registry_display_row<W: std::io::Write>(
+    line: &str,
+    skill: &str,
+    out: &mut W,
+) -> std::io::Result<()> {
+    let confidence = valid_ratio(extract_number(line, "confidence").unwrap_or_default());
+    let last_verified = extract_string(line, "last_verified").unwrap_or_default();
+    let stability = valid_ratio(extract_number(line, "stability").unwrap_or_default());
+    let usage_count = valid_count(extract_number(line, "usage_count").unwrap_or_default());
+    let success_rate = valid_ratio(extract_number(line, "success_rate").unwrap_or_default());
+    let stale = extract_bool(line, "stale").unwrap_or(false);
+    let status = if stale { "stale" } else { "fresh" };
+    writeln!(
+        out,
+        "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}",
+        crate::sanitize::strip_controls(skill),
+        confidence,
+        crate::sanitize::strip_controls(&last_verified),
+        stability,
+        usage_count,
+        success_rate,
+        status
+    )?;
+    if let Some(start) = string_field_start(line, "stale_reason") {
+        write!(out, "    stale reason: ")?;
+        write_json_string_display(&line[start..], out)?;
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 /// Extract a `"key":number` field from a JSON object line, verbatim.
@@ -1474,7 +1573,7 @@ impl<'a> JsonLineReader<'a> {
         Ok(cp)
     }
 
-    fn parse_string(&mut self) -> Result<String, ()> {
+    fn parse_string(&mut self, capture: bool) -> Result<String, ()> {
         if !self.consume_byte(b'"') {
             return Err(());
         }
@@ -1488,14 +1587,46 @@ impl<'a> JsonLineReader<'a> {
                 b'\\' => {
                     self.pos += 1;
                     match self.peek().ok_or(())? {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
+                        b'"' => {
+                            if capture {
+                                out.push('"');
+                            }
+                        }
+                        b'\\' => {
+                            if capture {
+                                out.push('\\');
+                            }
+                        }
+                        b'/' => {
+                            if capture {
+                                out.push('/');
+                            }
+                        }
+                        b'b' => {
+                            if capture {
+                                out.push('\u{8}');
+                            }
+                        }
+                        b'f' => {
+                            if capture {
+                                out.push('\u{c}');
+                            }
+                        }
+                        b'n' => {
+                            if capture {
+                                out.push('\n');
+                            }
+                        }
+                        b't' => {
+                            if capture {
+                                out.push('\t');
+                            }
+                        }
+                        b'r' => {
+                            if capture {
+                                out.push('\r');
+                            }
+                        }
                         b'u' => {
                             self.pos += 1;
                             let cp = self.hex4()?;
@@ -1514,7 +1645,9 @@ impl<'a> JsonLineReader<'a> {
                             } else {
                                 char::from_u32(cp).ok_or(())?
                             };
-                            out.push(decoded);
+                            if capture {
+                                out.push(decoded);
+                            }
                             continue;
                         }
                         _ => return Err(()),
@@ -1524,7 +1657,9 @@ impl<'a> JsonLineReader<'a> {
                 0x00..=0x1f => return Err(()),
                 _ => {
                     let c = self.input[self.pos..].chars().next().ok_or(())?;
-                    out.push(c);
+                    if capture {
+                        out.push(c);
+                    }
                     self.pos += c.len_utf8();
                 }
             }
@@ -1678,8 +1813,16 @@ impl<'a> JsonLineReader<'a> {
                 Ok(())
             }
             b'"' => {
-                let value = self.parse_string()?;
-                self.finish_scalar(Some(value))
+                let capture = matches!(
+                    self.stack.last(),
+                    Some(JsonFrame::Object {
+                        state: JsonObjectState::Colon,
+                        key,
+                        is_root: true,
+                    }) if key.as_deref() == Some("skill") && !self.skill_seen
+                );
+                let value = self.parse_string(capture)?;
+                self.finish_scalar(capture.then_some(value))
             }
             b'-' | b'0'..=b'9' => {
                 self.parse_number()?;
@@ -1729,7 +1872,7 @@ impl<'a> JsonLineReader<'a> {
                 if self.peek() != Some(b'"') {
                     return Err(());
                 }
-                let key = self.parse_string()?;
+                let key = self.parse_string(true)?;
                 if let Some(JsonFrame::Object {
                     key: slot, state, ..
                 }) = self.stack.get_mut(index)
@@ -1816,6 +1959,12 @@ fn registry_line_skill(line: &str) -> Result<String, RegistryLineErrorKind> {
     reader
         .skill
         .ok_or(RegistryLineErrorKind::MissingStringSkill)
+}
+
+/// Validate one non-empty registry line and return the structural skill
+/// key used by list's first-wins duplicate rule.
+pub fn validate_registry_line(line: &str) -> Result<String, RegistryLineErrorKind> {
+    registry_line_skill(line)
 }
 
 /// Parse registry.jsonl content into entries. Every non-empty line must
@@ -2520,6 +2669,48 @@ mod tests {
             display_safe(&entries[0]).stale_reason.as_deref(),
             Some("依存が更新されたため")
         );
+    }
+
+    #[test]
+    fn write_registry_display_row_matches_parse_and_display_copy() {
+        fn legacy_row(line: &str) -> String {
+            let entries = parse_registry(line).unwrap();
+            assert_eq!(entries.len(), 1);
+            let entry = display_safe(&entries[0]);
+            let status = if entry.stale { "stale" } else { "fresh" };
+            let mut out = format!(
+                "{:<40} {:>10} {:>12} {:>9} {:>6} {:>8} {:>7}\n",
+                entry.skill,
+                entry.confidence,
+                entry.last_verified,
+                entry.stability,
+                entry.usage_count,
+                entry.success_rate,
+                status
+            );
+            if let Some(reason) = &entry.stale_reason {
+                out.push_str(&format!("    stale reason: {reason}\n"));
+            }
+            out
+        }
+
+        let lines = [
+            r#"{"skill":"alpha","confidence":0.500,"last_verified":"2026-01-01","stability":0.500,"usage_count":1,"success_rate":0.250,"stale":false}"#,
+            r#"{"stale":true,"success_rate":0.25,"usage_count":7,"stability":0.5,"last_verified":"2026-01-01","confidence":0.5,"skill":"shuffled","stale_reason":"order free"}"#,
+            r#"{"skill":"al\u0007pha","confidence":1e-3,"last_verified":"2026-01-0\u0007","stability":0.0,"usage_count":0,"success_rate":1.0,"stale":true,"stale_reason":"dep \u001b[31mred\u001b[0m\rOVER\nNEXT\tTAB \ud83d\ude00"}"#,
+            r#"{"nested":{"skill":"nested-first"},"skill":"structural","confidence":0.5,"stale":false,"stale_reason":"shown even when fresh"}"#,
+            r#"{"skill":"first","skill":"second","stale":true,"stale":false,"confidence":0.5,"stale_reason":"first reason","stale_reason":"second reason"}"#,
+        ];
+        for line in lines {
+            let skill = validate_registry_line(line).unwrap();
+            let mut streamed = Vec::new();
+            write_registry_display_row(line, &skill, &mut streamed).unwrap();
+            assert_eq!(
+                String::from_utf8(streamed).unwrap(),
+                legacy_row(line),
+                "line: {line:?}"
+            );
+        }
     }
 
     #[test]
